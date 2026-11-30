@@ -2,6 +2,14 @@
 
 Newest first. Each entry cites its commits; `git log` is the full backstop.
 
+## 2026-11-29 — Repo catch-up, Errno 22 diagnosis
+
+- Fast-forwarded a stale desktop checkout from 1.3.0 (`3205431`) to `2bf8dee`. 101 tests pass. Latest release is v1.4.2; `2bf8dee` is unreleased. Entries for 1.3.0–1.4.2 were never written here; see `git log`.
+- **Bug:** after installing 1.4.2 (GPU), Sort failed with `[Errno 22] Invalid argument` on the cached model's `info.json`.
+- **Evidence:** the cache is intact. The running app had Windows RedirectionGuard enabled, and enabling only that policy in a test process reproduced the exact error (underlying `WinError 448`). Inno Setup 6.7 enables it on Setup by default and child processes inherit it. With Developer Mode on, HuggingFace caches files as symlinks, which the policy blocks.
+- **Inferred:** the app inherited the policy from the installer's post-install Launch checkbox.
+- **Proposed, not applied:** start the app through Explorer in `setup.iss` `[Run]`, verify with a test installer, ship as 1.4.3. Keep RedirectionGuard on for Setup. Reopening from the Start menu is the suggested workaround, not yet confirmed.
+
 ## 2026-06-14 — Phase 4c, Advanced-mode removal + tooltips, v1.2.0 release
 
 **Shipped v1.2.0:** https://github.com/dagills22191/TrailCamAnalyzer/releases/tag/v1.2.0
