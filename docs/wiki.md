@@ -1,6 +1,6 @@
 # TrailCam Sorter — Wiki
 
-> Version 1.3.0 · Single-file Python app + Windows installer
+> Python desktop/CLI app + Windows installer
 
 ---
 
@@ -501,18 +501,17 @@ Tests live in `tests/` and cover:
 
 ### Code structure
 
-Everything lives in a single file (`trailcam_sorter.py`) by design for easy distribution. Key sections:
+The core logic is organized into focused modules under `trailcam/`, with `trailcam_sorter.py` serving as the thin CLI/GUI entry point and a backward-compatible re-export facade:
 
-| Section | Description |
+| File | Description |
 |---|---|
-| Constants / theme | Colors, version, UI palette |
-| `group_events()` | Scan + parse + cluster files into events |
-| `load_model()` | Download and initialize SpeciesNet |
-| `run_classifier_backend()` | Inference loop with progress callback |
-| `sort_files()` | Copy/move files to output with collision handling |
-| `run_sort()` | Orchestrates all four pipeline phases |
-| `TrailCamApp` | CustomTkinter GUI class |
-| `main()` | CLI entry point |
+| `trailcam_sorter.py` | Thin CLI/GUI entry point and backward-compatible re-export facade |
+| `trailcam/config.py` | Constants, taxonomy helpers, defaults, settings persistence, and theme palette |
+| `trailcam/grouping.py` | File scanning, timestamp/EXIF parsing, burst grouping, and sharpness scoring |
+| `trailcam/inference.py` | GPU probing, SpeciesNet loading, model execution, and prediction parsing |
+| `trailcam/sorting.py` | Destination safety checks, deduplication, file copy/move, checkpoints, and CSV reports |
+| `trailcam/pipeline.py` | `RunResult` and `run_sort()` end-to-end pipeline orchestration |
+| `trailcam/gui.py` | CustomTkinter desktop UI (`TrailCamGUI`, preview panel, progress handling) |
 
 ---
 
@@ -599,7 +598,6 @@ See [`PLAN_phased_improvements.md`](../PLAN_phased_improvements.md) for the full
 | 4 — Polish | 🔲 Planned | README updates, GUI wording nits, Latin→common name label mapping |
 
 **Deferred (future):**
-- Module split (`trailcam_sorter.py` → `core/` + `ui/`) — deferred until contributors arrive
 - In-app Review workflow UI
 - Plugin classifier backend interface
 - Local dashboard with species trends and confidence distributions
