@@ -45,7 +45,10 @@ Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#AppExeName}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
+; Launch through Explorer, not directly: Setup runs with RedirectionGuard on and child
+; processes inherit it, which blocks the symlinks in the Hugging Face model cache
+; (Sort then fails with "[Errno 22] Invalid argument" on info.json).
+Filename: "{win}\explorer.exe"; Parameters: """{app}\{#AppExeName}"""; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
 ; Remove the downloaded model weights cache on uninstall (optional — comment out to keep)

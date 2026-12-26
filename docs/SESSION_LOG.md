@@ -2,6 +2,13 @@
 
 Newest first. Each entry cites its commits; `git log` is the full backstop.
 
+## 2026-12-26 — Errno 22 fix applied to the installer
+
+- **Cause confirmed:** a probe app launched by a test installer's post-install step (same `[Run]` pattern as ours, Inno 6.7.3) inherited RedirectionGuard and could not open the cached `info.json` symlink. The same probe started normally opened it.
+- **Fix:** `setup.iss` `[Run]` now launches the app through Explorer. With that line the probe ran un-elevated, without the policy, and opened the file. RedirectionGuard stays on for Setup.
+- **Side effect:** the post-install launch starts in `System32` rather than the app folder. The app uses no relative paths, so this should not matter.
+- **Not done:** no 1.4.3 build yet, so the fix is untested with the real app and installer.
+
 ## 2026-11-29 — Repo catch-up, Errno 22 diagnosis
 
 - Fast-forwarded a stale desktop checkout from 1.3.0 (`3205431`) to `2bf8dee`. 101 tests pass. Latest release is v1.4.2; `2bf8dee` is unreleased. Entries for 1.3.0–1.4.2 were never written here; see `git log`.
