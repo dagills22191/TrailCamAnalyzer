@@ -330,8 +330,8 @@ def test_video_only_event_matches_nearest_classified_event(tmp_path):
     assert stats["Odocoileus Virginianus"] == 2  # deer image + matched video
 
 
-def test_video_only_event_skips_when_no_nearby_classified_event(tmp_path):
-    """Video-only events farther than the matching window should be skipped."""
+def test_video_only_event_goes_to_unmatched_when_no_nearby_event(tmp_path):
+    """Video-only events farther than the matching window are kept, not dropped."""
     import logging
 
     src = tmp_path / "src"
@@ -367,9 +367,8 @@ def test_video_only_event_skips_when_no_nearby_classified_event(tmp_path):
         sharpness=False,
     )
 
-    copied = [f for f in dst.rglob("*") if f.is_file()]
-    assert len(copied) == 1  # only classified image copied
-    assert sum(stats.values()) == 1
+    assert len(list((dst / "Unmatched Videos").glob("*.mp4"))) == 1
+    assert stats == {"Odocoileus Virginianus": 1, "Unmatched Videos": 1}
 
 
 def test_video_only_event_matches_at_exact_max_gap(tmp_path):

@@ -2,6 +2,14 @@
 
 Newest first. Each entry cites its commits; `git log` is the full backstop.
 
+## 2026-12-26 — Review and 1.4.3 (not released yet)
+
+- Top-down review: `docs/REVIEW_2026-12-26.md` (`8f959ef`).
+- **Nothing left out:** blanks go to `Blank/`, unmatched videos to `Unmatched Videos/`, and the results card says so. Video-only folders are sorted without loading the model.
+- **Re-runs do not duplicate:** a file already in the output under the same name is skipped and counted. With Move on, the original stays in the source. Limit: a file that gets a *different* species on a later run is still copied to the new folder.
+- Checked by dry run on a real card using the previous run's predictions: 1,228 files = 1,143 already sorted + 50 blank + 35 unmatched.
+- Pinned `speciesnet==5.0.4`, because 5.0.6 documents a different output format.
+
 ## 2026-12-26 — Errno 22 fix applied to the installer
 
 - **Cause confirmed:** a probe app launched by a test installer's post-install step (same `[Run]` pattern as ours, Inno 6.7.3) inherited RedirectionGuard and could not open the cached `info.json` symlink. The same probe started normally opened it.

@@ -47,7 +47,7 @@ from typing import Callable, Literal, Optional
 # Constants
 # ---------------------------------------------------------------------------
 
-__version__ = "1.4.2"
+__version__ = "1.4.3"
 
 # Amber accent used to signal a pending cancel (progress bar + status text).
 # Status accents, as (light, dark) so they re-theme with appearance mode.
@@ -126,6 +126,10 @@ VIDEO_EXTS = {".mp4", ".avi", ".mov", ".mkv"}
 ALL_EXTS = IMAGE_EXTS | VIDEO_EXTS
 VIDEO_MATCH_MAX_GAP_SECONDS = 60
 VIDEO_MATCH_MODES = ("nearest", "minute")
+# Holding folders for files with no identified animal. Always real subfolders,
+# even in flat-output mode, so they never mix with identified photos.
+BLANK_FOLDER = "Blank"
+UNMATCHED_VIDEO_FOLDER = "Unmatched Videos"
 CLASSIFIER_BACKENDS = ("speciesnet",)
 # Processing-device preference. 'auto' = use the GPU if usable, else CPU.
 DEVICE_CHOICES = ("auto", "cpu", "gpu")
@@ -547,6 +551,18 @@ def format_run_summary(result: "RunResult") -> dict:
     if result.csv_report_path:
         reports.append(Path(result.csv_report_path).name)
 
+    notes: list[str] = []
+    blanks = result.species_counts.get(BLANK_FOLDER, 0)
+    unmatched = result.species_counts.get(UNMATCHED_VIDEO_FOLDER, 0)
+    if blanks or unmatched:
+        notes.append(
+            f"no animal identified: {blanks} blank, {unmatched} unmatched video — worth a quick look"
+        )
+    if result.already_sorted_skipped:
+        notes.append(f"already in output, not copied again: {result.already_sorted_skipped}")
+    if result.exact_duplicates_skipped:
+        notes.append(f"exact duplicates skipped: {result.exact_duplicates_skipped}")
+
     banner = ("dry_run", "DRY RUN — no files were moved.") if result.dry_run else None
 
     return {
@@ -554,6 +570,7 @@ def format_run_summary(result: "RunResult") -> dict:
         "total": result.total_files_sorted,
         "timing": timing,
         "reports": reports,
+        "notes": notes,
         "banner": banner,
         "output": str(result.output),
     }
@@ -1026,6 +1043,7 @@ class RunResult:
     video_matching: dict[str, int]
     event_key_sources: dict[str, int]
     exact_duplicates_skipped: int = 0
+    already_sorted_skipped: int = 0
     report_path: Optional[Path] = None
     csv_report_path: Optional[Path] = None
     checkpoint_path: Optional[Path] = None
@@ -1097,6 +1115,31 @@ def compute_file_sha256(path: Path, chunk_size: int = 1024 * 1024) -> Optional[s
         return None
 
 
+def is_already_copied(src: Path, dst: Path, sample: int = 64 * 1024) -> bool:
+    """Return True when ``dst`` already holds the same content as ``src``.
+
+    Copies keep the original's modified time, so a match on size and time plus
+    the first and last ``sample`` bytes is accepted without reading whole
+    videos. Same size but a different time falls back to a full hash.
+    """
+    try:
+        a, b = src.stat(), dst.stat()
+        if a.st_size != b.st_size:
+            return False
+        if abs(a.st_mtime - b.st_mtime) <= 2:  # FAT/exFAT cards store 2 s steps
+            with src.open("rb") as fa, dst.open("rb") as fb:
+                if fa.read(sample) != fb.read(sample):
+                    return False
+                tail = max(0, a.st_size - sample)
+                fa.seek(tail)
+                fb.seek(tail)
+                return fa.read(sample) == fb.read(sample)
+    except OSError:
+        return False
+    digest = compute_file_sha256(src)
+    return digest is not None and digest == compute_file_sha256(dst)
+
+
 def sort_files(
     events: dict[str, list[Path]],
     predictions: dict[str, dict],
@@ -1117,10 +1160,12 @@ def sort_files(
 ) -> dict[str, int]:
     """Copy/move files into species subfolders, renamed to yyyy-mm-dd_HH-MM-SS_species.ext.
 
-    Blank predictions are skipped. Low-confidence/unknown go to Review/.
+    Blank predictions go to Blank/. Low-confidence/unknown go to Review/.
+    Files already present in the output from an earlier run are not copied again.
     Video-only events are matched by the selected strategy:
     - nearest: nearest confidently classified image event within VIDEO_MATCH_MAX_GAP_SECONDS
     - minute: legacy minute-bucket matching
+    Videos with no match go to Unmatched Videos/.
     Returns counter {species_folder: count}.
     """
     stats: dict[str, int] = defaultdict(int)
@@ -1135,6 +1180,7 @@ def sort_files(
     reserved_destinations: set[str] = set()
     seen_hashes: set[str] = set()
     duplicates_skipped = 0
+    already_sorted = 0
 
     # Build candidates for video-only matching from confidently classified image events.
     minute_species, video_match_candidates = build_video_match_candidates(
@@ -1174,14 +1220,14 @@ def sort_files(
             if not species_name:
                 local_video_match_stats["video_unmatched"] += 1
                 if video_match_mode == "minute":
-                    log.debug("Event %s: video-only, no image match within same minute, skipping", event_key)
+                    log.debug("Event %s: video-only, no image match within same minute", event_key)
                 else:
                     log.debug(
-                        "Event %s: video-only, no image match within %d seconds, skipping",
+                        "Event %s: video-only, no image match within %d seconds",
                         event_key,
                         VIDEO_MATCH_MAX_GAP_SECONDS,
                     )
-                continue
+                species_name = UNMATCHED_VIDEO_FOLDER
         else:
             pred = predictions.get(str(rep), {})
             label = pred.get("prediction", "")
@@ -1189,17 +1235,17 @@ def sort_files(
             species_name = sanitize_label(label) if label else ""
 
             if species_name.lower() == "blank":
-                log.debug("Event %s: blank prediction, skipping", event_key)
-                continue
-
-            if not is_confident_species(label, score, min_confidence):
+                log.debug("Event %s: blank prediction", event_key)
+                species_name = BLANK_FOLDER
+            elif not is_confident_species(label, score, min_confidence):
                 log.debug("Event %s: score %.3f label '%s' -> Review",
                           event_key, score, label)
                 species_name = "Review"
 
         date_str = f"{event_key[:4]}-{event_key[4:6]}-{event_key[6:8]}"
         time_str = f"{event_key[9:11]}-{event_key[11:13]}-{event_key[13:15]}"
-        target_dir = dest_root / species_name if subfolders else dest_root
+        holding = species_name in (BLANK_FOLDER, UNMATCHED_VIDEO_FOLDER)
+        target_dir = dest_root / species_name if subfolders or holding else dest_root
 
         files_to_copy = (
             [rep_map[event_key]] + [f for f in files if f.suffix.lower() in VIDEO_EXTS]
@@ -1221,10 +1267,21 @@ def sort_files(
             stem = f"{date_str}_{time_str}_{species_name}"
             dst = target_dir / f"{stem}{ext}"
             i2 = 2
-            while dst.exists() or str(dst) in reserved_destinations:
+            in_output = False
+            while True:
+                if str(dst) not in reserved_destinations:
+                    if not dst.exists():
+                        break
+                    if is_already_copied(f, dst):
+                        in_output = True
+                        break
                 dst = target_dir / f"{stem}_{i2}{ext}"
                 i2 += 1
             reserved_destinations.add(str(dst))
+            if in_output:
+                already_sorted += 1
+                log.debug("Already in output: %s  ->  %s/%s", f.name, species_name, dst.name)
+                continue
 
             if dry_run:
                 log.debug("[DRY RUN] %s  %s  ->  %s/%s", verb, f.name, species_name, dst.name)
@@ -1240,7 +1297,10 @@ def sort_files(
         video_match_stats.update(local_video_match_stats)
     if dedupe_stats is not None:
         dedupe_stats.clear()
-        dedupe_stats.update({"exact_duplicates_skipped": duplicates_skipped})
+        dedupe_stats.update({
+            "exact_duplicates_skipped": duplicates_skipped,
+            "already_sorted_skipped": already_sorted,
+        })
 
     return dict(stats)
 
@@ -1504,29 +1564,6 @@ def run_sort(
     log.info("Will classify %d representative images (%d video-only events)",
              len(images_to_classify), video_only)
 
-    if not images_to_classify:
-        log.warning("No images to classify -- nothing to do.")
-        return RunResult(
-            source=source,
-            output=dest_root,
-            dry_run=dry_run,
-            total_files_scanned=total_files,
-            total_events=len(events),
-            classified_image_events=0,
-            video_only_events=len(events),
-            total_files_sorted=0,
-            species_counts={},
-            review_files=0,
-            phase_timings=phase_timings,
-            video_matching={
-                "video_only_events": len(events),
-                "video_matched_nearest": 0,
-                "video_matched_minute": 0,
-                "video_unmatched": len(events),
-            },
-            event_key_sources=grouping_source_stats,
-        )
-
     if sharpness and not is_cv2_available():
         log.warning("--sharpest enabled but OpenCV (cv2) is not available; "
                     "falling back to default representative selection.")
@@ -1535,37 +1572,41 @@ def run_sort(
         progress_callback(0.10)
 
     # 3. Load model & run inference (cannot be interrupted mid-inference)
-    status("Loading model…")
-    load_start = time.perf_counter()
-    use_gpu = resolve_use_gpu(device, log)
-    model = load_classifier_backend(classifier_backend, log, use_gpu=use_gpu)
-    phase_timings["load_model"] = time.perf_counter() - load_start
-    if progress_callback:
-        progress_callback(0.20)
+    predictions: dict[str, dict] = {}
+    if images_to_classify:
+        status("Loading model…")
+        load_start = time.perf_counter()
+        use_gpu = resolve_use_gpu(device, log)
+        model = load_classifier_backend(classifier_backend, log, use_gpu=use_gpu)
+        phase_timings["load_model"] = time.perf_counter() - load_start
+        if progress_callback:
+            progress_callback(0.20)
 
-    status(f"Running inference on {len(images_to_classify)} images…")
-    inference_start = time.perf_counter()
-    _outer_progress = progress_callback
+        status(f"Running inference on {len(images_to_classify)} images…")
+        inference_start = time.perf_counter()
+        _outer_progress = progress_callback
 
-    def _inference_progress(frac: float):
-        if _outer_progress:
-            _outer_progress(0.20 + 0.65 * frac)
+        def _inference_progress(frac: float):
+            if _outer_progress:
+                _outer_progress(0.20 + 0.65 * frac)
 
-    predictions = classify_with_backend(
-        classifier_backend,
-        model,
-        images_to_classify,
-        country,
-        region,
-        log,
-        cancel_event=cancel_event,
-        progress_callback=_inference_progress,
-        min_confidence=confidence,
-        preview_callback=preview_callback,
-    )
-    phase_timings["inference"] = time.perf_counter() - inference_start
-    if progress_callback:
-        progress_callback(0.85)
+        predictions = classify_with_backend(
+            classifier_backend,
+            model,
+            images_to_classify,
+            country,
+            region,
+            log,
+            cancel_event=cancel_event,
+            progress_callback=_inference_progress,
+            min_confidence=confidence,
+            preview_callback=preview_callback,
+        )
+        phase_timings["inference"] = time.perf_counter() - inference_start
+        if progress_callback:
+            progress_callback(0.85)
+    else:
+        log.warning("No photos to identify; videos go to %s/", UNMATCHED_VIDEO_FOLDER)
 
     check()  # honour cancel after inference completes
 
@@ -1658,6 +1699,7 @@ def run_sort(
         video_match_stats.get("video_unmatched", 0),
     )
     log.info("Duplicates skipped (exact hash): %d", dedupe_stats.get("exact_duplicates_skipped", 0))
+    log.info("Already in output, not copied again: %d", dedupe_stats.get("already_sorted_skipped", 0))
     log.info(
         "TIMINGS (s) | group=%.2f load=%.2f inference=%.2f sort=%.2f total=%.2f",
         phase_timings.get("group_events", 0.0),
@@ -1687,6 +1729,7 @@ def run_sort(
         video_matching=video_match_stats,
         event_key_sources=grouping_source_stats,
         exact_duplicates_skipped=dedupe_stats.get("exact_duplicates_skipped", 0),
+        already_sorted_skipped=dedupe_stats.get("already_sorted_skipped", 0),
         report_path=report_path,
         csv_report_path=csv_report_path,
         checkpoint_path=checkpoint_path,
@@ -2482,7 +2525,7 @@ class TrailCamGUI:
         lines.append(f"{'TOTAL':.<{width}} {s['total']}")
         self.summary_body.configure(text="\n".join(lines))
 
-        meta_parts = [s["timing"]]
+        meta_parts = [*s["notes"], s["timing"]]
         if s["reports"]:
             meta_parts.append("report: " + " · ".join(s["reports"]))
         self.summary_meta.configure(text="\n".join(meta_parts))

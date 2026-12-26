@@ -8,7 +8,9 @@ Automatically identifies animals in trail camera photos and videos using Google 
 - Classifies one representative image per trigger event, then applies the same label to every file in that burst (variants `_1`, `_2`, associated `.mp4`)
 - Matches video-only events to the nearest confidently classified image event (up to 60 seconds apart)
 - Renames all output files to `yyyy-mm-dd_HH-MM-SS_Species Name.ext` for easy browsing and sorting
-- Skips blank frames; routes uncertain or low-confidence results to a `Review/` folder for manual inspection
+- Puts frames with no animal in `Blank/` and videos with no matching photo in `Unmatched Videos/`, so nothing is silently left out
+- Safe to re-run on the same card: files already in the output are not copied again
+- Routes uncertain or low-confidence results to a `Review/` folder for manual inspection
 - **Copy or move** — non-destructive copy by default, or move to save disk space
 - **Basic / Advanced GUI modes** — simple one-click interface by default; toggle Advanced for expert controls
 - **Species subfolders** — organises output into one folder per species, or dump flat into a single folder
