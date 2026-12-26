@@ -8,7 +8,7 @@ Newest first. Each entry cites its commits; `git log` is the full backstop.
 - **Nothing left out:** blanks go to `Blank/`, unmatched videos to `Unmatched Videos/`, and the results card says so. Video-only folders are sorted without loading the model.
 - **Re-runs do not duplicate:** a file already in the output under the same name is skipped and counted. With Move on, the original stays in the source. Limit: a file that gets a *different* species on a later run is still copied to the new folder.
 - Checked by dry run on a real card using the previous run's predictions: 1,228 files = 1,143 already sorted + 50 blank + 35 unmatched.
-- **CPU over GPU upgrade broke (WinError 127 on `torch_cuda.dll`):** the installer never removed old files, so 277 GPU-version leftovers (3.84 GB) stayed. Setup now clears `_internal` first. Awaiting an install test.
+- **CPU over GPU upgrade broke (WinError 127 on `torch_cuda.dll`):** the installer never removed old files, so 277 GPU-version leftovers (3.84 GB) stayed. Setup now clears `_internal` first. Reinstall test: 0 leftovers, and a full real sort completed (1,228 files accounted for, 1,134 not copied again, 685 s on CPU). 9 files got a different label than the earlier GPU run and so were copied to a second folder.
 - Errno 22 fix confirmed in the real app: launched from the installer, RedirectionGuard is off.
 - Pinned `speciesnet==5.0.4`, because 5.0.6 documents a different output format.
 
