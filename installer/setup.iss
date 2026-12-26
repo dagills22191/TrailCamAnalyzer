@@ -9,7 +9,10 @@
 #define AppPublisher "dagills22191"
 #define AppURL "https://github.com/dagills22191/TrailCamAnalyzer"
 #define AppExeName "TrailCamSorter.exe"
-#define SourceDir "..\dist\TrailCamSorter"
+; GPU build: ISCC /DSourceDir=<gpu dist folder> /FTrailCamSorter-GPU-Setup installer\setup.iss
+#ifndef SourceDir
+  #define SourceDir "..\dist\TrailCamSorter"
+#endif
 
 [Setup]
 AppId={{A7E3F2D1-4B8C-4F9A-B2E1-3C7D5F9A1B2E}
