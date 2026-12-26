@@ -98,6 +98,7 @@ def test_every_file_is_sorted_by_itself(world, card, tmp_path):
     assert files(tmp_path / "out") == [
         "Blank/2026-01-01_08-00-00_Blank.jpg", "Blue Jay/2026-01-01_08-00-00_Blue Jay.jpg",
         "Blue Jay/2026-01-01_08-00-01_Blue Jay.mp4", "Review/2026-01-01_08-00-02_Review.jpg"]
+    assert r.damaged == 1 and any("1 in Review" in n for n in format_run_summary(r)["notes"])
     assert r.total_files_sorted == r.total_files_scanned == 4 and r.birds_named == 2 and (r.photos, r.videos) == (3, 1)
     report = json.loads((tmp_path / "out/_sort_report.json").read_text(encoding="utf-8"))
     assert [f["file"] for f in report["files"]] == sorted(p.name for p in card.iterdir())
@@ -184,3 +185,9 @@ def test_empty_folder(world, tmp_path):
 def test_move_empties_the_card_once(world, card, tmp_path):
     r = sort(card, tmp_path, move=True)
     assert r.total_files_sorted == 4 and files(card) == []
+
+
+def test_unwritable_report_does_not_look_like_a_failed_sort(world, card, tmp_path):
+    (tmp_path / "locked.csv").mkdir()
+    r = sort(card, tmp_path, report_csv=tmp_path / "locked.csv")
+    assert r.total_files_sorted == 4 and any("report" in n for n in r.notices)

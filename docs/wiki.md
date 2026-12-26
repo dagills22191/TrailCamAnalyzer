@@ -1,6 +1,6 @@
 # TrailCam Sorter — Wiki
 
-> Version 1.3.0 · Single-file Python app + Windows installer
+> Version 1.5.0 · Python app + Windows installer
 
 ---
 
@@ -297,7 +297,7 @@ yyyy-mm-dd_HH-MM-SS_Species Name_2.ext    (collision suffix)
 
 `--sharpest` scores each still image in a burst using Laplacian variance (a standard blur detection metric) and keeps only the highest-scoring frame. Useful when your camera fires 3–5 shots per trigger. Videos are always included regardless of this setting.
 
-Requires OpenCV (`opencv-python`). If OpenCV is unavailable, sharpness scoring is silently skipped and the first image is used.
+Requires OpenCV (`opencv-python`). If OpenCV is unavailable, the app says so in the log and keeps every photo.
 
 ### EXIF Timestamp Fallback
 
@@ -506,7 +506,7 @@ python trailcam_sorter.py
 
 ### Sharpness scoring not working
 
-`--sharpest` requires OpenCV (`opencv-python`). If it's missing, all images get a sharpness score of 0 and the first image is used instead. Install it:
+`--sharpest` requires OpenCV (`opencv-python`). If it's missing, every photo is kept. Install it:
 ```bash
 pip install opencv-python
 ```

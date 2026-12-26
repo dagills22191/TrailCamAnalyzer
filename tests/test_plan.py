@@ -132,12 +132,13 @@ def test_real_species_is_never_undone(box, weaker):
     assert box.tree() == [f"Blue Jay/{STAMP}_Blue Jay.jpg"]
 
 
-def test_source_inside_output_is_never_moved(box):
+def test_source_inside_output_is_sorted_but_the_original_stays(box):
     a = box.photo()
     kept = box.put(f"Bird/{STAMP}_Bird.jpg", a)
     box.store.plan_place(box.out, f"Bird/{STAMP}_Bird.jpg", ["Bird"])
+    assert box.sort(job(kept, "Blue Jay"), source=box.out / "Bird") == [COPY]
+    assert kept.exists() and (box.out / f"Blue Jay/{STAMP}_Blue Jay.jpg").exists()
     assert box.sort(job(kept, "Blue Jay"), source=box.out / "Bird") == [SKIP]
-    assert kept.exists()
 
 
 def test_never_overwrites(box):
@@ -277,3 +278,76 @@ def test_move_to_another_drive_keeps_the_original_until_the_copy_is_done(box, mo
     with pytest.raises(OSError):
         tc_plan._transfer(a, box.src / "b.jpg", keep=False)
     assert a.exists()
+
+
+def test_raw_files_inside_the_output_do_not_match_themselves(box):
+    raw = box.put("Incoming/a.jpg", box.photo())
+    assert box.sort(job(raw, "Blue Jay"), source=box.out / "Incoming") == [COPY]
+    assert box.sort(job(raw, "Blue Jay"), source=box.out / "Incoming") == [SKIP]
+
+
+def test_file_in_its_right_place_inside_the_source_is_done(box):
+    kept = box.put(f"Blue Jay/{STAMP}_Blue Jay.jpg", box.photo())
+    assert box.sort(job(kept, "Blue Jay"), source=box.out / "Blue Jay") == [SKIP]
+
+
+def test_recycle_bin_and_unfinished_copies_do_not_count(box):
+    a = box.photo()
+    box.put("$RECYCLE.BIN/S-1/$RABC.jpg", a)
+    box.put(f"Blue Jay/{STAMP}_Blue Jay.jpg.part", a)
+    assert box.sort(job(a, "Blue Jay")) == [COPY]
+
+
+def test_blocked_rename_of_a_read_only_file_leaves_no_partial_copy(box, monkeypatch):
+    a = box.photo()
+    a.chmod(0o444)
+    real = os.rename
+    monkeypatch.setattr(os, "rename", lambda *_: (_ for _ in ()).throw(PermissionError(13, "in use")))
+    box.sort(job(a, "Blue Jay"))
+    assert box.tree() == []
+    monkeypatch.setattr(os, "rename", real)
+    assert box.sort(job(a, "Blue Jay")) == [COPY]
+    a.chmod(0o666)
+
+
+@pytest.mark.parametrize("before, after", [
+    (["Blue Jay", "Squirrel X"], ["Squirrel X", "Bird"]), (["Deer", "Human"], ["Human"]), (["Deer", "Vehicle"], ["Vehicle"]),
+])
+def test_a_setting_never_drops_a_named_species(box, before, after):
+    a = box.photo()
+    box.sort(job(a, *before))
+    tree = box.tree()
+    assert box.sort(job(a, *after)) == [SKIP] and box.tree() == tree
+
+
+def test_switching_species_folders_off_moves_nothing(box):
+    a = box.photo()
+    box.sort(job(a, "Blue Jay"))
+    assert box.sort(job(a, "Blue Jay"), subfolders=False) == [SKIP]
+
+
+def test_planning_can_be_stopped(box):
+    class Stop(Exception):
+        pass
+
+    def step(i):
+        if i == 1:
+            raise Stop
+    hashed = []
+    with pytest.raises(Stop):
+        box.plan(job(box.photo("a.jpg"), "Blue Jay"), job(box.photo("b.jpg"), "Blue Jay"), step=step,
+                 full_hash=lambda p: hashed.append(p) or p.name)
+    assert len(hashed) == 1
+
+
+def test_move_that_cannot_remove_the_original_is_not_a_failure(box, monkeypatch):
+    import tc_plan
+    a = box.photo()
+
+    def transfer(src, dst, keep):
+        dst.write_bytes(src.read_bytes())
+        return False
+    monkeypatch.setattr(tc_plan, "_transfer", transfer)
+    plan = box.plan(job(a, "Blue Jay"), move=True)
+    execute(plan, box.out, box.store, LOG)
+    assert plan[0].original_left and plan[0].error is None

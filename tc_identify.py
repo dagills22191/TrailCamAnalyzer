@@ -16,6 +16,8 @@ RAW_VERSION = 1
 MIN_BOX = 0.20   # boxes fainter than this are mostly noise
 MAX_BOXES = 12
 CHUNK = 8
+CHUNK_PIXELS = 60_000_000   # fewer photos at a time when they are large, to limit memory
+BIG_PIECE = 4_000_000       # prepare pieces above this one at a time: each needs 12 bytes a pixel
 # Where to look in a video, as fractions of its length. The second set only if the first finds nothing.
 LOOK_FIRST = (0.1, 0.5, 0.9)
 LOOK_AGAIN = (0.0, 0.2, 0.3, 0.4, 0.65, 0.8)
@@ -27,6 +29,29 @@ def read_photo(path: Path):
     if image is None:
         raise OSError("cannot read this photo")
     return image
+
+
+def _chunks(paths: list[Path]) -> Iterator[list[Path]]:
+    """Groups of up to CHUNK photos, within CHUNK_PIXELS (a single photo may exceed it)."""
+    from PIL import Image
+    group, total = [], 0
+    for path in paths:
+        try:
+            with Image.open(path) as image:
+                pixels = image.width * image.height
+        except Exception:
+            pixels = 0  # unreadable; reported when it is loaded
+        if group and (len(group) == CHUNK or total + pixels > CHUNK_PIXELS):
+            yield group
+            group, total = [], 0
+        group.append(path)
+        total += pixels
+    if group:
+        yield group
+
+
+def _out_of_gpu_memory(error: Exception) -> bool:
+    return type(error).__name__ == "OutOfMemoryError"
 
 
 def video_frames(path: Path, positions: Iterable[float]) -> list:
@@ -95,12 +120,17 @@ class Identifier:
             except Exception as e:  # corrupt files raise all sorts of things
                 return None, None, str(e) or type(e).__name__
 
-        pending = [self._pool.submit(load, p) for p in paths[:CHUNK * 2]]
-        for start in range(0, len(paths), CHUNK):
-            chunk = paths[start:start + CHUNK]
-            loaded = [f.result() for f in pending[:CHUNK]]
-            following = paths[start + CHUNK * 2:start + CHUNK * 3]
-            pending = pending[CHUNK:] + [self._pool.submit(load, p) for p in following]
+        chunks = _chunks(paths)
+
+        def start():
+            group = next(chunks, None)
+            return group and (group, [self._pool.submit(load, p) for p in group])
+
+        ahead = start()
+        while ahead:
+            (chunk, pending), ahead = ahead, start()
+            loaded = [f.result() for f in pending]
+            pending.clear()  # the futures hold the images too
             good = [(image, ready) for image, ready, error in loaded if error is None]
             frames = iter(self._frames(good))
             for path, (_, _, error) in zip(chunk, loaded):
@@ -145,7 +175,7 @@ class Identifier:
         """Detect, then classify every box, then get bird features for the likely birds."""
         frames, crops = [], []
         for n, (image, ready) in enumerate(images):
-            found = self._detector.predict(str(n), ready).get("detections") or []
+            found = self._on_gpu(self._detector, "predict", str(n), ready).get("detections") or []
             dets = [{"label": d["label"], "conf": round(float(d["conf"]), 4), "bbox": list(d["bbox"])} for d in found]
             boxes = [d for d in dets if d["conf"] >= MIN_BOX][:MAX_BOXES]
             frame = {"crops": []}
@@ -156,15 +186,35 @@ class Identifier:
                 frame["crops"].append(crop)
                 crops.append((crop, image, piece))
             frames.append(frame)
-        ready = list(self._pool.map(lambda c: self._classifier.preprocess(c[2]), crops))
+        ready = [None] * len(crops)
+        small = [i for i, c in enumerate(crops) if c[2].width * c[2].height <= BIG_PIECE]
+        for i, done in zip(small, self._pool.map(lambda i: self._classifier.preprocess(crops[i][2]), small)):
+            ready[i] = done
+        for i, (_, _, piece) in enumerate(crops):
+            if ready[i] is None:
+                ready[i] = self._classifier.preprocess(piece)
         for k in range(0, len(crops), 16):
             ids = [str(i) for i in range(k, min(k + 16, len(crops)))]
-            for i, result in zip(ids, self._classifier.batch_predict(ids, ready[k:k + 16])):
+            for i, result in zip(ids, self._on_gpu(self._classifier, "batch_predict", ids, ready[k:k + 16])):
                 answer = result.get("classifications") or {}
                 crops[int(i)][0]["classes"] = list(answer.get("classes", []))
                 crops[int(i)][0]["scores"] = [round(float(s), 4) for s in answer.get("scores", [])]
         self._name_birds([(crop, image) for crop, image, _ in crops if wants_bird_name(crop, FEATURE_MIN)])
         return frames
+
+    def _on_gpu(self, model, method: str, *args):
+        """Call a SpeciesNet model; if the GPU runs out of memory, move that model to the CPU and repeat."""
+        try:
+            return getattr(model, method)(*args)
+        except RuntimeError as e:
+            if not _out_of_gpu_memory(e) or model.device == "cpu":
+                raise
+        import torch
+        self._log.warning("The GPU ran out of memory; part of the work continues on the CPU, which is slower.")
+        model.model.to("cpu")
+        model.device = "cpu"
+        torch.cuda.empty_cache()
+        return getattr(model, method)(*args)
 
     def _name_birds(self, birds: list) -> None:
         if self._encoder is None or not birds:

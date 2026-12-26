@@ -12,6 +12,8 @@ Newest first. Each entry cites its commits; `git log` is the full backstop.
 - Sorting into a copy of the 1.4.3 output moved 694 files and added none. Full, part, full again: nothing moved.
 - Time on the GPU, first run: 471 files in 107 s (1.4.3: 47 s). Second run of 1,228 files: 8 s.
 - 7 videos on the feeder card are damaged and go to Review. They no longer make each run reload the models.
+- Independent review found 12 problems, all fixed with tests: files inside the output matching themselves and never being sorted, leftover partial copies counting as sorted, no CPU fallback when SpeciesNet runs out of GPU memory, high memory use on large photos, settings changes undoing names, two open windows losing saved results, and smaller ones. IDs were unchanged on both photo sets afterwards.
+- Known weak spot: folders with only a few files are less reliable (about 9 of 49 clearly wrong or doubtful), because a photo goes under its least common species.
 
 ## 2026-12-26 — Review and 1.4.3 (released)
 

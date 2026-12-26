@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +22,10 @@ from tc_store import Store
 COPY, MOVE, RELABEL, SKIP, DUPLICATE = "copy", "move", "relabel", "skip", "duplicate"
 # 2026-12-07_12-29-56_Blue Jay + House Finch_2.jpg
 _OUR_NAME = re.compile(r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_(.+?)(?:_\d+)?$")
+
+
+PART = ".part"  # a copy still being written
+_NOT_OUTPUT = {"$recycle.bin", "system volume information"}  # present when the output is a whole drive
 
 
 @dataclass
@@ -40,6 +45,7 @@ class Action:
     old: Optional[Path] = None      # relabel only: the earlier copy to move
     extra: list[Path] = field(default_factory=list)  # other earlier copies, left alone
     error: Optional[str] = None     # set when the file could not be copied or moved
+    original_left: bool = False     # Move copied the file but could not remove the original
 
     @property
     def folder(self) -> str:
@@ -52,9 +58,10 @@ def _inside(path: Path, folder: Path) -> bool:
 
 def _index_by_size(root: Path) -> dict[int, list[Path]]:
     index: dict[int, list[Path]] = defaultdict(list)
-    for folder, _, names in os.walk(root):
+    for folder, inner, names in os.walk(root):
+        inner[:] = [d for d in inner if d.lower() not in _NOT_OUTPUT]
         for name in sorted(names):
-            if name.startswith("_sort_report"):
+            if name.startswith("_sort_report") or name.endswith(PART):
                 continue
             path = Path(folder) / name
             try:
@@ -66,8 +73,12 @@ def _index_by_size(root: Path) -> dict[int, list[Path]]:
 
 def make_plan(jobs: list[Job], dest_root: Path, source: Path, store: Store, *,
               same_content: Callable[[Path, Path], bool], move: bool = False, subfolders: bool = True,
-              full_hash: Optional[Callable[[Path], Optional[str]]] = None) -> list[Action]:
-    """One action per job, in order. Touches nothing. full_hash turns exact-duplicate skipping on."""
+              full_hash: Optional[Callable[[Path], Optional[str]]] = None,
+              step: Optional[Callable[[int], None]] = None) -> list[Action]:
+    """One action per job, in order. Touches nothing. full_hash turns exact-duplicate skipping on.
+
+    step(i) is called before each job and may raise to stop.
+    """
     counts: dict[str, int] = defaultdict(int)
     for job in jobs:
         for a in job.animals:
@@ -99,7 +110,9 @@ def make_plan(jobs: list[Job], dest_root: Path, source: Path, store: Store, *,
         old = label_of(path)
         return [old] if old and is_vague(old) else None
 
-    for job in jobs:
+    for i, job in enumerate(jobs):
+        if step:
+            step(i)
         if full_hash is not None:
             digest = full_hash(job.src)
             if digest and digest in seen:
@@ -113,7 +126,6 @@ def make_plan(jobs: list[Job], dest_root: Path, source: Path, store: Store, *,
             size = job.src.stat().st_size
         except OSError:
             size = -1
-        found = [p for p in index.get(size, []) if p not in claimed and same_content(job.src, p)]
         stamp = f"{job.when[:4]}-{job.when[4:6]}-{job.when[6:8]}_{job.when[9:11]}-{job.when[11:13]}-{job.when[13:15]}"
 
         def right_place(path: Path, names: list[str]) -> bool:
@@ -121,6 +133,18 @@ def make_plan(jobs: list[Job], dest_root: Path, source: Path, store: Store, *,
             home = dest_root / names[0] if subfolders or names[0] == BLANK else dest_root
             return label is not None and label.lower() == file_label(names).lower() and path.parent == home
 
+        def already_sorted(path: Path) -> bool:
+            """A file in the source folder only counts when it already sits where it belongs.
+
+            The source can be inside the output, and then every file would match itself.
+            """
+            if not _inside(path, source):
+                return True
+            previous = store.placement(dest_root, path.relative_to(dest_root).as_posix())
+            return right_place(path, order_names(job.animals, counts, previous) if job.status == "ok" else base)
+
+        found = [p for p in index.get(size, [])
+                 if p not in claimed and already_sorted(p) and same_content(job.src, p)]
         chosen, names, old_names = None, base, None
         if found:
             def options():
@@ -134,8 +158,7 @@ def make_plan(jobs: list[Job], dest_root: Path, source: Path, store: Store, *,
         extra = [p for p in found if p != chosen and p != job.src and not _inside(p, source)]
 
         if chosen is not None:
-            downgrade = old_names is not None and not is_vague(old_names[0]) and is_vague(names[0])
-            if right_place(chosen, names) or old_names is None or downgrade:
+            if right_place(chosen, names) or old_names is None or not _improves(old_names, names):
                 plan.append(Action(SKIP, job.src, names, chosen, extra=extra))
                 continue
 
@@ -154,6 +177,16 @@ def make_plan(jobs: list[Job], dest_root: Path, source: Path, store: Store, *,
     return plan
 
 
+def _improves(old: list[str], new: list[str]) -> bool:
+    """Whether new names are worth moving a file for. Changing a setting must never undo a name."""
+    before, after = {n.lower() for n in old}, {n.lower() for n in new}
+    if before == after:
+        return False
+    lost = {n for n in before - after if not is_vague(n)}
+    gained = {n for n in after - before if not is_vague(n)}
+    return bool(gained) or not lost
+
+
 def _free_twins(plan: list[Action]) -> None:
     """Identical source files each claim one copy, so a copy claimed later is not an extra."""
     used = {a.dst for a in plan if a.kind == SKIP} | {a.old for a in plan if a.kind == RELABEL}
@@ -161,20 +194,39 @@ def _free_twins(plan: list[Action]) -> None:
         action.extra = [p for p in action.extra if p not in used]
 
 
-def _transfer(src: Path, dst: Path, keep: bool) -> None:
-    """Copy or move without ever leaving a half-written file under its final name."""
+def _remove(path: Path) -> None:
+    """Delete a file even if it is marked read-only."""
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError:
+        os.chmod(path, stat.S_IWRITE)
+        path.unlink(missing_ok=True)
+
+
+def _transfer(src: Path, dst: Path, keep: bool) -> bool:
+    """Copy or move without ever leaving a half-written file under its final name.
+
+    Returns False when a move copied the file but could not remove the original.
+    """
     if not keep and src.stat().st_dev == dst.parent.stat().st_dev:
         os.rename(src, dst)
-        return
-    part = dst.with_name(dst.name + ".part")
+        return True
+    part = dst.with_name(f"{dst.name}.{os.getpid()}{PART}")  # two windows may share an output
     try:
         shutil.copy2(src, part)
         os.rename(part, dst)
     except BaseException:
-        part.unlink(missing_ok=True)  # only ever our own unfinished copy
+        try:
+            _remove(part)  # only ever our own unfinished copy
+        except OSError:
+            pass
         raise
     if not keep:
-        src.unlink()
+        try:
+            _remove(src)
+        except OSError:
+            return False
+    return True
 
 
 def execute(plan: list[Action], dest_root: Path, store: Store, log: logging.Logger, *, dry_run: bool = False,
@@ -205,7 +257,9 @@ def execute(plan: list[Action], dest_root: Path, store: Store, log: logging.Logg
             if action.kind == RELABEL:
                 os.rename(action.old, action.dst)
             else:
-                _transfer(action.src, action.dst, keep=action.kind == COPY)
+                action.original_left = not _transfer(action.src, action.dst, keep=action.kind == COPY)
+                if action.original_left:
+                    log.warning("Copied %s, but the original could not be removed.", action.src.name)
         except OSError as e:
             if e.errno == errno.ENOSPC or getattr(e, "winerror", None) == 112:
                 raise  # the disk is full, so every other file would fail too
@@ -214,6 +268,7 @@ def execute(plan: list[Action], dest_root: Path, store: Store, log: logging.Logg
             continue
         if action.kind == RELABEL:
             store.forget_place(dest_root, came)
+            store.flush()
             folder = action.old.parent
             if folder != dest_root:
                 try:

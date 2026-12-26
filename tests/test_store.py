@@ -59,3 +59,12 @@ def test_locked_database_never_raises(tmp_path, monkeypatch):
     s.flush()
     assert s.get("k") == {"v": 1}
     other.close()
+
+
+def test_damaged_file_is_replaced_once(tmp_path):
+    path = tmp_path / "r.db"
+    path.write_bytes(b"garbage" * 500)
+    s = Store(path, "m")
+    s.put("k", {"v": 1})
+    s.close()
+    assert Store(path, "m").get("k") == {"v": 1} and (tmp_path / "r.db.damaged").exists()

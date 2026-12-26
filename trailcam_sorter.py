@@ -444,6 +444,10 @@ def format_run_summary(result: "RunResult") -> dict:
         notes.append(f"less sharp burst photos left out: {result.burst_photos_left_out}")
     if result.unreadable:
         notes.append(f"could not be read or copied: {result.unreadable} — see the log")
+    if result.damaged:
+        notes.append(f"damaged, could not be opened fully: {result.damaged} in Review")
+    if result.originals_left:
+        notes.append(f"copied, but the original could not be removed: {result.originals_left}")
     if result.results_reused:
         notes.append(f"identified earlier, results reused: {result.results_reused}")
 
@@ -755,7 +759,20 @@ def load_model(log: logging.Logger, use_gpu: bool = False):
         # files and lets cached runs skip the network entirely.
         from speciesnet import SpeciesNet
         model_dir = _resolve_pinned_model(log)
-        model = SpeciesNet(str(model_dir))
+        try:
+            model = SpeciesNet(str(model_dir))
+        except RuntimeError as e:
+            if type(e).__name__ != "OutOfMemoryError":
+                raise
+            log.warning("Not enough GPU memory for SpeciesNet; it will run on the CPU, which is slower.")
+            use_gpu = False
+            import torch
+            torch.cuda.empty_cache()
+            has_gpu, torch.cuda.is_available = torch.cuda.is_available, lambda: False
+            try:
+                model = SpeciesNet(str(model_dir))
+            finally:
+                torch.cuda.is_available = has_gpu
 
         # Report the device actually in use so a silent CPU fallback is visible.
         try:
@@ -815,6 +832,8 @@ class RunResult:
     results_reused: int = 0
     burst_photos_left_out: int = 0
     unreadable: int = 0
+    damaged: int = 0
+    originals_left: int = 0
     notices: list[str] = field(default_factory=list)
     report_path: Optional[Path] = None
     csv_report_path: Optional[Path] = None
@@ -879,6 +898,8 @@ def write_report(result: "RunResult", details: list[dict], log: logging.Logger) 
             "results_reused": result.results_reused,
             "less_sharp_burst_photos_left_out": result.burst_photos_left_out,
             "unreadable": result.unreadable,
+            "damaged": result.damaged,
+            "originals_left": result.originals_left,
         },
         "timings_seconds": result.phase_timings,
         "event_key_sources": result.event_key_sources,
@@ -1070,7 +1091,8 @@ def run_sort(
                 match_bird=matcher.match if matcher else None, bird_names=common_names())
             jobs.append(tc_plan.Job(path, event_key, tc_labels.names_in(animals), outcome))
         plan = tc_plan.make_plan(jobs, dest_root, source, store, same_content=is_already_copied, move=move,
-                                 subfolders=subfolders, full_hash=compute_file_sha256 if dedupe_exact else None)
+                                 subfolders=subfolders, full_hash=compute_file_sha256 if dedupe_exact else None,
+                                 step=lambda i: check())
 
         def step(i):
             check()
@@ -1101,6 +1123,7 @@ def run_sort(
         relabeled=kinds[tc_plan.RELABEL],
         birds_named=sum(1 for j in jobs if any(a.cls == "aves" and a.level == tc_labels.SPECIES for a in j.animals)),
         results_reused=reused, burst_photos_left_out=left_out, unreadable=unreadable + failed, notices=notices,
+        damaged=sum(1 for _, _, key in files if raws[key]["error"]), originals_left=sum(a.original_left for a in plan),
     )
 
     # 4. Reports
@@ -1111,9 +1134,14 @@ def run_sort(
             "result": j.status, "action": a.kind if not a.error else "failed",
             "output": a.dst.relative_to(dest_root).as_posix() if a.dst else None,
         } for a, j in zip(plan, jobs)]
-        result.report_path = write_report(result, details, log)
-        if report_csv is not None:
-            result.csv_report_path = write_species_csv(dest_root, dict(stats), log, csv_path=report_csv)
+        # The files are already sorted, so a report that is open in Excel must not look like a failed sort.
+        try:
+            result.report_path = write_report(result, details, log)
+            if report_csv is not None:
+                result.csv_report_path = write_species_csv(dest_root, dict(stats), log, csv_path=report_csv)
+        except OSError as e:
+            log.warning("Could not write a report: %s", e)
+            notices.append("a report could not be written. If it is open in another program, close it.")
 
     log.info("")
     log.info("=== SORTING COMPLETE ===")
@@ -1167,6 +1195,9 @@ def _identify(files, store, country, region, name_birds, device, confidence, log
     if todo or unnamed:
         status("Loading models (the first run downloads them)…")
         use_gpu = resolve_use_gpu(device, log)
+    # SpeciesNet first: it matters more if the GPU is short of memory.
+    model = load_model(log, use_gpu=use_gpu) if todo else None
+    check()
     if matcher and (todo or unnamed):
         try:
             encoder = load_bird_encoder(log, use_gpu)
@@ -1174,7 +1205,6 @@ def _identify(files, store, country, region, name_birds, device, confidence, log
             log.warning("The bird model could not be loaded (%s).", e)
             notices.append("birds not named this time: the bird model could not be loaded. Sort again to name them.")
     check()
-    model = load_model(log, use_gpu=use_gpu) if todo else None
     combine = make_combiner(model.ensemble if model else load_rules(log), country, region)
     timings["load_model"] = time.perf_counter() - load_start
     progress(0.10)
@@ -1207,13 +1237,15 @@ def _identify(files, store, country, region, name_birds, device, confidence, log
         for n, key in enumerate(unnamed, 1):
             if encoder and who.finish(paths[key], raws[key], paths[key].suffix.lower() in VIDEO_EXTS):
                 store.put(key, raws[key])
+            if n % 8 == 0:
+                store.flush()
             advance(1, f"Naming birds: {n} of {len(unnamed)}")
         for kind, batch, weight in (("photos", photos, 1), ("videos", videos, 4)):
             for n, (path, raw) in enumerate(getattr(who, kind)(list(batch)), 1):
                 key = batch[path]
                 raws[key] = raw
                 store.put(key, raw)
-                if n % 8 == 0:
+                if n % 8 == 0 or kind == "videos":  # do not keep other windows waiting
                     store.flush()
                 if preview_callback and kind == "photos" and (n % 8 == 1 or n == len(batch)):
                     animals = [a for a in names_for(raw, confidence)[0] if a.level < tc_labels.HUMAN]

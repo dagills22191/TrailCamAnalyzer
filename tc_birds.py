@@ -103,9 +103,13 @@ class BirdEncoder:
         # Only the image side is used; drop the text side to save memory.
         model.transformer = None
         model.token_embedding = None
-        self._model = model.eval().to(self.device)
+        self._model = model.eval()
         if self.device == "cuda":
-            self._model.half()
+            try:
+                self._model.half().to("cuda")
+            except torch.cuda.OutOfMemoryError:
+                self._to_cpu()
+                log.warning("Not enough GPU memory for the bird model; it will run on the CPU.")
         log.info("Bird model ready (%s)", "GPU" if self.device == "cuda" else "CPU")
 
     def encode(self, crops: list) -> list[str]:
@@ -115,11 +119,14 @@ class BirdEncoder:
             try:
                 out += self._run(batch)
             except self._torch.cuda.OutOfMemoryError:
-                self._torch.cuda.empty_cache()
-                self._model.float().to("cpu")
-                self.device = "cpu"
+                self._to_cpu()
                 out += self._run(batch)
         return out
+
+    def _to_cpu(self) -> None:
+        self._model.to("cpu").float()
+        self.device = "cpu"
+        self._torch.cuda.empty_cache()
 
     def _run(self, batch) -> list[str]:
         batch = batch.to(self.device)

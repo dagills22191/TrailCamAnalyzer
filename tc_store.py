@@ -44,12 +44,24 @@ class Store:
             return
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            self._db = sqlite3.connect(path, timeout=5)
-            self._db.execute("CREATE TABLE IF NOT EXISTS results(key TEXT, model TEXT, raw TEXT, PRIMARY KEY(key, model))")
-            self._db.execute("CREATE TABLE IF NOT EXISTS placed(root TEXT, path TEXT, names TEXT, PRIMARY KEY(root, path))")
-            self._db.commit()
+            try:
+                self._open(path)
+            except sqlite3.OperationalError:
+                raise  # locked or unreachable, not damaged
+            except sqlite3.DatabaseError as e:
+                self._db.close()
+                self._db = None
+                os.replace(path, path.with_name(path.name + ".damaged"))
+                self._log.warning("The saved results were damaged (%s); starting a new file.", e)
+                self._open(path)
         except (sqlite3.Error, OSError) as e:
             self._give_up(e)
+
+    def _open(self, path: Path) -> None:
+        self._db = sqlite3.connect(path, timeout=30)  # another window may be saving
+        self._db.execute("CREATE TABLE IF NOT EXISTS results(key TEXT, model TEXT, raw TEXT, PRIMARY KEY(key, model))")
+        self._db.execute("CREATE TABLE IF NOT EXISTS placed(root TEXT, path TEXT, names TEXT, PRIMARY KEY(root, path))")
+        self._db.commit()
 
     def _give_up(self, error: Exception) -> None:
         self._log.warning("Saved results are unavailable (%s); carrying on without them.", error)

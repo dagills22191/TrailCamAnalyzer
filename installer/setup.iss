@@ -30,8 +30,8 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
-; First-run model download needs ~1 GB free beyond the install itself
-ExtraDiskSpaceRequired=1073741824
+; First-run model download needs ~3 GB free beyond the install itself
+ExtraDiskSpaceRequired=3221225472
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

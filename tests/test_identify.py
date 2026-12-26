@@ -153,3 +153,34 @@ def test_bird_model_can_catch_up_later(photo):
     later, c = make(detector, Encoder())
     assert later.finish(path, raw, False)
     assert raw["frames"][0]["crops"][0]["feat"] == "feat" and detector.calls == 0 and c.sizes == []
+
+
+def test_large_photos_are_read_a_few_at_a_time(photo, monkeypatch):
+    monkeypatch.setattr(ti, "CHUNK_PIXELS", 45_000)  # each test photo is 20,000 pixels
+    paths = [photo(f"{i}.jpg") for i in range(5)]
+    assert [len(c) for c in ti._chunks(paths)] == [2, 2, 1]
+    who, _ = make(Detector(det(0.9)))
+    assert [p for p, _ in who.photos(paths)] == paths
+
+
+def test_out_of_gpu_memory_moves_that_model_to_the_cpu(photo):
+    torch = pytest.importorskip("torch")
+
+    class Tight(Detector):
+        device = "cuda"
+
+        class model:
+            moved = None
+
+            @classmethod
+            def to(cls, where):
+                cls.moved = where
+
+        def predict(self, name, image):
+            if self.device == "cuda":
+                raise torch.cuda.OutOfMemoryError("full")
+            return super().predict(name, image)
+    d = Tight(det(0.9))
+    who, _ = make(d)
+    [(_, raw)] = who.photos([photo()])
+    assert raw["error"] is None and d.device == d.model.moved == "cpu"
