@@ -2,7 +2,7 @@
 
 Newest first. Each entry cites its commits; `git log` is the full backstop.
 
-## 2026-12-26 — 1.5.0 built (not released)
+## 2026-12-26 — 1.5.0 (released)
 
 - **Birds get names:** BioCLIP 2 names each bird SpeciesNet finds, choosing from per-state and per-country lists made once with BirdNET's location model. SpeciesNet's own state list was unusable for birds (it lacked Carolina Wren in Virginia).
 - **Every file is identified by itself.** Videos use their own frames, so nearest-photo matching and `Unmatched Videos` are gone. Several species in a photo: one copy, under the less common one.
@@ -14,6 +14,10 @@ Newest first. Each entry cites its commits; `git log` is the full backstop.
 - 7 videos on the feeder card are damaged and go to Review. They no longer make each run reload the models.
 - Independent review found 12 problems, all fixed with tests: files inside the output matching themselves and never being sorted, leftover partial copies counting as sorted, no CPU fallback when SpeciesNet runs out of GPU memory, high memory use on large photos, settings changes undoing names, two open windows losing saved results, and smaller ones. IDs were unchanged on both photo sets afterwards.
 - Known weak spot: folders with only a few files are less reliable (about 9 of 49 clearly wrong or doubtful), because a photo goes under its least common species.
+- Install test on the GPU version: 1,228 files in 328 s, 694 moved to better folders, none lost or duplicated, originals unchanged. Same card again: 2 s. A second card (225 files) also sorted cleanly.
+- Backlit birds can be misnamed: on the second card about 6 crows were probably filed as Common Raven.
+- Not tested: installing the CPU version. Its packaged app sorted 12 files correctly.
+- **Released v1.5.0** with both installers (tag at `b1de538`).
 
 ## 2026-12-26 — Review and 1.4.3 (released)
 
