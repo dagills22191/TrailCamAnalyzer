@@ -1,3 +1,4 @@
 speciesnet==5.0.4
+open_clip_torch==4.3.0
 customtkinter
 opencv-python

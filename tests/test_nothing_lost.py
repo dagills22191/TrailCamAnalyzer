@@ -1,101 +1,186 @@
-"""Every scanned file must be sorted or counted, and re-runs must not duplicate."""
+"""Whole runs with stand-in models: every file is sorted or counted, and repeats cost nothing."""
+import json
 import logging
-import os
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+import tc_birds
+import tc_identify
 import trailcam_sorter as ts
-from trailcam_sorter import format_run_summary, group_events, pick_representative, run_sort, sort_files
+from trailcam_sorter import format_run_summary, run_sort
 
 LOG = logging.getLogger("test")
-BIRD = "id;aves;;;;;bird"
-BLANK = "id;;;;;;blank"
+BIRD, BLANK = "u;aves;;;;;bird", "u;;;;;;blank"
 
 
-def _sort(src, dst, label=BIRD, **kw):
-    events = group_events(src)
-    reps = {k: r for k, v in events.items() if (r := pick_representative(v))}
-    preds = {str(r): {"prediction": label, "prediction_score": 0.9} for r in reps.values()}
-    dedupe = {}
-    stats = sort_files(events, preds, reps, dst, 0.4, kw.pop("move", False),
-                       kw.pop("dry_run", False), LOG, dedupe_stats=dedupe, **kw)
-    return stats, dedupe["already_sorted_skipped"]
+class World:
+    """Stand-ins for the models. A file's first letter decides what is in it."""
+    models = rules = encoders = 0
+    encoder_works = True
 
-
-def _files(root):
-    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
+    def raw(self, path, encoder):
+        kind = path.read_bytes()[:1]
+        if kind == b"X":
+            return {"v": 1, "error": "bad", "frames": []}
+        label = BIRD if kind == b"B" else BLANK
+        feat = "jay" if encoder and kind == b"B" else None
+        return {"v": 1, "error": None, "frames": [{"at": 0.1, "crops": [
+            {"dets": [{"label": "animal", "conf": 0.9, "bbox": [0, 0, 1, 1]}], "whole": False,
+             "classes": [label], "scores": [0.9], "feat": feat}]}]}
 
 
 @pytest.fixture
-def src(tmp_path):
-    d = tmp_path / "src"
+def world(monkeypatch):
+    w = World()
+
+    class FakeIdentifier:
+        def __init__(self, detector, classifier, encoder, log, has_animal):
+            self.encoder = encoder
+
+        def photos(self, paths):
+            return ((p, w.raw(p, self.encoder)) for p in paths)
+        videos = photos
+
+        def finish(self, path, raw, is_video):
+            raw["frames"][0]["crops"][0]["feat"] = "jay"
+            return True
+
+        def close(self):
+            pass
+
+    class Model:
+        detector = classifier = ensemble = None
+
+    def load_model(log, use_gpu=False):
+        w.models += 1
+        return Model()
+
+    def load_encoder(log, use_gpu=False):
+        if not w.encoder_works:
+            raise OSError("no internet")
+        w.encoders += 1
+        return object()
+    monkeypatch.setattr(tc_identify, "Identifier", FakeIdentifier)
+    monkeypatch.setattr(tc_birds.BirdMatcher, "match", lambda self, feat: ("Blue Jay", 0.95))
+    monkeypatch.setattr(ts, "load_model", load_model)
+    monkeypatch.setattr(ts, "load_bird_encoder", load_encoder)
+    monkeypatch.setattr(ts, "load_rules", lambda log: None)
+    monkeypatch.setattr(ts, "make_combiner", lambda *a: lambda classes, scores, dets: (classes[0], scores[0]))
+    return w
+
+
+@pytest.fixture
+def card(tmp_path):
+    d = tmp_path / "card"
     d.mkdir()
+    for name, data in {"20260101_080000.jpg": b"B1", "20260101_080000_1.jpg": b"-2", "20260101_080001.mp4": b"B3",
+                       "20260101_080002.jpg": b"X4"}.items():
+        (d / name).write_bytes(data)
     return d
 
 
-@pytest.mark.parametrize("subfolders", [True, False])
-def test_blank_photos_are_kept_in_their_own_folder(src, tmp_path, subfolders):
-    (src / "20260101_080000.jpg").write_bytes(b"a")
-    stats, _ = _sort(src, tmp_path / "out", BLANK, subfolders=subfolders)
-    assert stats == {"Blank": 1}
-    assert _files(tmp_path / "out") == ["Blank/2026-01-01_08-00-00_Blank.jpg"]
+def sort(card, tmp_path, **kw):
+    args = dict(country="USA", region="VA", move=False, dry_run=False, results_path=tmp_path / "r.db")
+    args.update(kw)
+    return run_sort(card, tmp_path / "out", 0.4, log=LOG, **args)
 
 
-def test_second_run_copies_nothing(src, tmp_path):
-    (src / "20260101_080000.jpg").write_bytes(b"a")
-    (src / "20260101_080000_1.jpg").write_bytes(b"b")
-    (src / "20260101_080000_2.jpg").write_bytes(b"b")  # identical burst frames
-    out = tmp_path / "out"
-    assert _sort(src, out) == ({"Bird": 3}, 0)
-    before = _files(out)
-    assert _sort(src, out) == ({}, 3)
-    assert _files(out) == before
+def files(root):
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() and p.name[0] != "_")
 
 
-def test_rerun_detected_when_modified_time_changed(src, tmp_path):
-    f = src / "20260101_080000.jpg"
-    f.write_bytes(b"a")
-    _sort(src, tmp_path / "out")
-    os.utime(f, (1, 1))
-    assert _sort(src, tmp_path / "out") == ({}, 1)
+def test_every_file_is_sorted_by_itself(world, card, tmp_path):
+    r = sort(card, tmp_path)
+    assert files(tmp_path / "out") == [
+        "Blank/2026-01-01_08-00-00_Blank.jpg", "Blue Jay/2026-01-01_08-00-00_Blue Jay.jpg",
+        "Blue Jay/2026-01-01_08-00-01_Blue Jay.mp4", "Review/2026-01-01_08-00-02_Review.jpg"]
+    assert r.total_files_sorted == r.total_files_scanned == 4 and r.birds_named == 2 and (r.photos, r.videos) == (3, 1)
+    report = json.loads((tmp_path / "out/_sort_report.json").read_text(encoding="utf-8"))
+    assert [f["file"] for f in report["files"]] == sorted(p.name for p in card.iterdir())
+    assert report["files"][0]["animals"] == [{"name": "Blue Jay", "confidence": 0.95}]
 
 
-def test_different_photo_with_same_timestamp_is_still_copied(src, tmp_path):
-    f = src / "20260101_080000.jpg"
-    f.write_bytes(b"a")
-    _sort(src, tmp_path / "out")
-    stat = f.stat()
-    f.write_bytes(b"z")  # same size and time, different content
-    os.utime(f, (stat.st_atime, stat.st_mtime))
-    assert _sort(src, tmp_path / "out") == ({"Bird": 1}, 0)
-    assert len(_files(tmp_path / "out")) == 2
+def test_second_run_loads_nothing_and_copies_nothing(world, card, tmp_path):
+    (card / "20260101_080002.jpg").unlink()  # a failed read is retried, so leave it out here
+    sort(card, tmp_path)
+    before = files(tmp_path / "out")
+    r = sort(card, tmp_path)
+    assert (world.models, world.encoders) == (1, 1)
+    assert r.total_files_sorted == 0 and r.already_sorted_skipped == 3 and r.results_reused == 3
+    assert files(tmp_path / "out") == before
+    assert any("not copied again: 3" in n for n in format_run_summary(r)["notes"])
 
 
-def test_move_never_deletes_an_original_already_in_output(src, tmp_path):
-    f = src / "20260101_080000.jpg"
-    f.write_bytes(b"a")
-    _sort(src, tmp_path / "out")
-    assert _sort(src, tmp_path / "out", move=True) == ({}, 1)
-    assert f.exists()
+def test_unreadable_file_is_tried_again(world, card, tmp_path):
+    sort(card, tmp_path)
+    (card / "20260101_080002.jpg").write_bytes(b"B4")
+    assert sort(card, tmp_path).species_counts == {"Blue Jay": 1}
 
 
-def test_video_only_folder_is_sorted_without_loading_the_model(src, tmp_path, monkeypatch):
-    (src / "20260101_080000.mp4").write_bytes(b"v")
-    monkeypatch.setattr(ts, "load_classifier_backend", lambda *a, **k: pytest.fail("model loaded"))
-    out = tmp_path / "out"
-    out.mkdir()
-    result = run_sort(src, out, 0.4, None, None, False, False, False, LOG)
-    assert result.species_counts == {"Unmatched Videos": 1}
-    assert result.total_files_sorted == result.total_files_scanned == 1
-    assert "1 unmatched video" in format_run_summary(result)["notes"][0]
+def test_broken_file_does_not_reload_the_models(world, card, tmp_path, monkeypatch):
+    sort(card, tmp_path)
+    r = sort(card, tmp_path)
+    assert world.models == 1 and r.results_reused == 4
+    monkeypatch.setattr(tc_identify, "readable", lambda path, is_video: True)  # the card is back in
+    sort(card, tmp_path)
+    assert world.models == 2
 
 
-def test_run_sort_fresh_output_folder_video_only(src, tmp_path):
-    (src / "20260101_080000.mp4").write_bytes(b"v")
-    run_sort(src, tmp_path / "new", 0.4, None, None, False, False, False, LOG)
-    result = run_sort(src, tmp_path / "new", 0.4, None, None, False, False, False, LOG)
-    assert result.already_sorted_skipped == 1
-    assert "already in output, not copied again: 1" in format_run_summary(result)["notes"]
+def test_dry_run_saves_results_but_no_files(world, card, tmp_path):
+    (card / "20260101_080002.jpg").unlink()
+    r = sort(card, tmp_path, dry_run=True)
+    assert r.total_files_sorted == 3 and not (tmp_path / "out").exists()
+    sort(card, tmp_path)
+    assert world.models == 1
+
+
+def test_bird_model_missing_then_available(world, card, tmp_path):
+    (card / "20260101_080002.jpg").unlink()
+    world.encoder_works = False
+    r = sort(card, tmp_path)
+    assert r.species_counts == {"Bird": 2, "Blank": 1} and "birds not named" in r.notices[0]
+    world.encoder_works = True
+    r = sort(card, tmp_path)
+    assert world.models == 1 and r.relabeled == 2 and r.species_counts == {"Blue Jay": 2}
+    assert not (tmp_path / "out/Bird").exists()
+
+
+def test_turning_bird_naming_off_does_not_undo_names(world, card, tmp_path):
+    sort(card, tmp_path)
+    before = files(tmp_path / "out")
+    r = sort(card, tmp_path, name_birds=False)
+    assert files(tmp_path / "out") == before and r.relabeled == 0
+
+
+def test_without_a_country_birds_stay_bird(world, card, tmp_path):
+    r = sort(card, tmp_path, country=None, region=None)
+    assert r.species_counts["Bird"] == 2 and world.encoders == 0
+
+
+def test_cancel_keeps_finished_work(world, card, tmp_path):
+    stop = threading.Event()
+    with pytest.raises(ts.Cancelled):
+        sort(card, tmp_path, cancel_event=stop,
+             status_callback=lambda s: stop.set() if s.startswith("Identifying photos: 1") else None)
+    assert not (tmp_path / "out").exists()
+    assert sort(card, tmp_path).results_reused == 1
+
+
+def test_broken_results_file_does_not_stop_a_sort(world, card, tmp_path):
+    (tmp_path / "r.db").write_bytes(b"garbage" * 500)
+    assert sort(card, tmp_path).total_files_sorted == 4
+
+
+def test_empty_folder(world, tmp_path):
+    (tmp_path / "card").mkdir()
+    r = sort(tmp_path / "card", tmp_path)
+    assert r.total_files_scanned == 0 and world.models == 0
+
+
+def test_move_empties_the_card_once(world, card, tmp_path):
+    r = sort(card, tmp_path, move=True)
+    assert r.total_files_sorted == 4 and files(card) == []

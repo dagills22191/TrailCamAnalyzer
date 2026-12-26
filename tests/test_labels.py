@@ -1,0 +1,130 @@
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+import tc_labels as t
+
+BIRDS = {"cyanocitta cristata": "Blue Jay", "corvus corax": "Common Raven"}
+JAY = "u;aves;passeriformes;corvidae;cyanocitta;cristata;blue jay"
+AVES = "u;aves;;;;;bird"
+GRAY = "u;mammalia;rodentia;sciuridae;sciurus;carolinensis;eastern gray squirrel"
+BLANK = "u;;;;;;blank"
+
+
+def name(label, country="USA", region="VA"):
+    a = t.animal_from_label(label, 0.9, country, region, BIRDS)
+    return a and a.name
+
+
+@pytest.mark.parametrize("label,expected", [
+    ("u;mammalia;artiodactyla;cervidae;odocoileus;;odocoileus species", "White-Tailed Deer"),
+    ("u;mammalia;artiodactyla;cervidae;;;cervidae family", "Mammal"),
+    ("u;mammalia;rodentia;sciuridae;sciurus;;sciurus species", "Squirrel"),
+    ("u;mammalia;rodentia;sciuridae;;;sciuridae family", "Squirrel"),
+    ("u;mammalia;chiroptera;vespertilionidae;;;vespertilionidae family", "Mammal"),
+    ("u;aves;passeriformes;corvidae;corvus;;corvus species", "Bird"),
+    ("u;reptilia;;;;;reptile", "Other Animal"),
+    ("u;aves;passeriformes;corvidae;corvus;corax;northern raven", "Common Raven"),
+    ("u;mammalia;carnivora;canidae;canis;familiaris;domestic dog", "Domestic Dog"),
+    ("u;aves;accipitriformes;accipitridae;x;y;cooper's hawk", "Cooper's Hawk"),
+    ("u;;;;;;animal", None), ("u;;;;;;blank", None), ("unknown", None),
+])
+def test_label_to_name(label, expected):
+    assert name(label) == expected
+
+
+def test_deer_is_only_narrowed_where_whitetails_are_the_only_kind():
+    deer = "u;mammalia;artiodactyla;cervidae;odocoileus;;odocoileus species"
+    assert name(deer, region="CO") == "Mammal"
+    assert name(deer, region=None) == "Mammal"
+    assert name(deer, country="CAN", region=None) == "Mammal"
+
+
+def test_old_latin_folders_are_vague_and_species_are_not():
+    for old in ("Odocoileus Species", "Sciuridae Family", "Carnivorous Mammal", "Bird", "Review", "Unmatched Videos"):
+        assert t.is_vague(old)
+    for real in ("Blue Jay", "Domestic Dog", "Human", "Vehicle", "White-Tailed Deer"):
+        assert not t.is_vague(real)
+
+
+def crop(*pairs, det="animal", conf=0.9, feat=None):
+    return {"classes": [c for c, _ in pairs], "scores": [s for _, s in pairs],
+            "dets": [{"label": det, "conf": conf}] if det else [], "feat": feat}
+
+
+def run(*crops, match=None, confidence=0.4, error=None):
+    raw = {"v": 1, "error": error, "frames": [{"crops": list(crops)}]}
+    animals, status = t.interpret(raw, lambda classes, scores, dets: (classes[0], scores[0]), confidence=confidence,
+                                  country="USA", region="VA", match_bird=match, bird_names=BIRDS)
+    return {a.name: round(a.score, 2) for a in animals}, status
+
+
+def test_sure_bird_is_named_and_unsure_bird_stays_bird():
+    c = crop((AVES, 0.6), feat="x")
+    assert run(c, match=lambda f: ("Tufted Titmouse", 0.70)) == ({"Tufted Titmouse": 0.70}, "ok")
+    assert run(c, match=lambda f: ("Tufted Titmouse", 0.69)) == ({"Bird": 0.6}, "ok")
+    assert run(c, match=None) == ({"Bird": 0.6}, "ok")
+
+
+def test_speciesnet_species_kept_when_bird_model_is_unsure():
+    assert run(crop((JAY, 0.8), feat="x"), match=lambda f: ("Pine Siskin", 0.3))[0] == {"Blue Jay": 0.8}
+
+
+def test_bird_model_is_never_asked_about_anything_else():
+    def never(_):
+        raise AssertionError("asked")
+    run(crop((GRAY, 0.9), (AVES, 0.05), feat="x"), match=never)
+    run(crop((BLANK, 0.9), feat="x"), match=never)
+    run(crop(("u;;;;;;human", 0.5), (AVES, 0.4), feat="x"), match=never)
+    run(crop(("u;aves;galliformes;phasianidae;gallus;gallus domesticus;domestic chicken", 0.9), feat="x"), match=never)
+
+
+def test_every_animal_in_a_photo_is_reported():
+    names, status = run(crop((GRAY, 0.9)), crop((AVES, 0.9), feat="x"), match=lambda f: ("Blue Jay", 0.99))
+    assert set(names) == {"Eastern Gray Squirrel", "Blue Jay"} and status == "ok"
+
+
+def test_blank_and_review():
+    assert run(crop((BLANK, 0.9), det=None)) == ({}, "blank")
+    assert run(crop((GRAY, 0.2))) == ({}, "review")
+    assert run(crop(("u;;;;;;animal", 0.9))) == ({}, "review")
+    assert run(error="cannot open") == ({}, "review")
+    # a faint extra box does not turn a blank into a review
+    assert run(crop((BLANK, 0.9), conf=0.3), crop((GRAY, 0.1), conf=0.25)) == ({}, "blank")
+
+
+def A(name, level=t.SPECIES, score=0.9, cls="", family=""):
+    return t.Animal(name, score, level, cls, family)
+
+
+def test_group_is_dropped_beside_a_species_it_covers():
+    jay, bird = A("Blue Jay", cls="aves"), A("Bird", t.GROUP, cls="aves")
+    gray = A("Eastern Gray Squirrel", cls="mammalia", family="sciuridae")
+    squirrel = A("Squirrel", t.GROUP, cls="mammalia", family="sciuridae")
+    mammal, human = A("Mammal", t.GROUP, cls="mammalia"), A("Human", t.HUMAN, cls="mammalia")
+    assert t.names_in([jay, bird]) == [jay]
+    assert t.names_in([gray, squirrel, mammal]) == [gray]
+    assert t.names_in([squirrel, mammal]) == [squirrel]
+    assert t.names_in([bird, gray]) == [bird, gray]
+    assert t.names_in([human, mammal]) == [human, mammal]
+
+
+def test_order_rare_first_then_surer_then_wildlife_before_people():
+    jay, finch = A("Blue Jay"), A("House Finch", score=0.99)
+    assert t.order_names([finch, jay], {"House Finch": 50, "Blue Jay": 2}) == ["Blue Jay", "House Finch"]
+    assert t.order_names([jay, finch], {"House Finch": 2, "Blue Jay": 2}) == ["House Finch", "Blue Jay"]
+    crowd = [A("Vehicle", t.VEHICLE), A("Human", t.HUMAN), A("Domestic Dog", t.DOMESTIC), A("Bird", t.GROUP), jay]
+    assert t.order_names(crowd, {"Blue Jay": 99}) == ["Blue Jay", "Bird", "Domestic Dog", "Human", "Vehicle"]
+
+
+def test_order_is_kept_once_filed():
+    animals, counts = [A("House Finch"), A("Blue Jay")], {"House Finch": 1, "Blue Jay": 9}
+    assert t.order_names(animals, counts, ["Blue Jay", "House Finch"]) == ["Blue Jay", "House Finch"]
+    assert t.order_names(animals, counts, ["Blue Jay"]) == ["House Finch", "Blue Jay"]
+
+
+def test_filename_lists_three_at_most():
+    assert t.file_label(["A", "B", "C", "D"]) == "A + B + C"

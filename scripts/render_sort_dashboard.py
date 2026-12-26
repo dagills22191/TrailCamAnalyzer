@@ -27,7 +27,6 @@ def _table_rows_from_mapping(mapping: dict[str, object]) -> str:
 def render_dashboard_html(report: dict[str, object], title: str = "TrailCam Sort Dashboard") -> str:
     summary = report.get("summary", {}) if isinstance(report.get("summary"), dict) else {}
     species_counts = report.get("species_counts", {}) if isinstance(report.get("species_counts"), dict) else {}
-    video_matching = report.get("video_matching", {}) if isinstance(report.get("video_matching"), dict) else {}
     event_key_sources = report.get("event_key_sources", {}) if isinstance(report.get("event_key_sources"), dict) else {}
     timings = report.get("timings_seconds", {}) if isinstance(report.get("timings_seconds"), dict) else {}
 
@@ -78,8 +77,8 @@ def render_dashboard_html(report: dict[str, object], title: str = "TrailCam Sort
 
     <div class=\"grid\">
       <div class=\"card\"><div class=\"label\">Files Sorted</div><div class=\"value\">{total_sorted}</div></div>
-      <div class=\"card\"><div class=\"label\">Total Events</div><div class=\"value\">{escape(str(report.get("total_events", 0)))}</div></div>
-      <div class=\"card\"><div class=\"label\">Classified Image Events</div><div class=\"value\">{escape(str(summary.get("classified_image_events", 0)))}</div></div>
+      <div class=\"card\"><div class=\"label\">Files Scanned</div><div class=\"value\">{escape(str(summary.get("files_scanned", 0)))}</div></div>
+      <div class=\"card\"><div class=\"label\">Birds Named</div><div class=\"value\">{escape(str(summary.get("files_with_a_bird_named", 0)))}</div></div>
       <div class=\"card\"><div class=\"label\">Top Category</div><div class=\"value small\">{escape(str(top_species[0]))} ({escape(str(top_species[1]))})</div></div>
     </div>
 
@@ -94,9 +93,9 @@ def render_dashboard_html(report: dict[str, object], title: str = "TrailCam Sort
 
     <div class=\"section\">
       <table>
-        <thead><tr><th>Video Matching Metric</th><th>Value</th></tr></thead>
+        <thead><tr><th>Run Detail</th><th>Value</th></tr></thead>
         <tbody>
-          {_table_rows_from_mapping(video_matching)}
+          {_table_rows_from_mapping({k.replace("_", " "): v for k, v in summary.items()})}
         </tbody>
       </table>
     </div>

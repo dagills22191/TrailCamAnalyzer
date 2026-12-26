@@ -18,6 +18,7 @@ def test_empty_config_yields_defaults():
     assert s["species_subfolders"] is True
     assert s["sharpness"] is False
     assert s["exif_fallback"] is True
+    assert s["name_birds"] is True
     assert s["move"] is False
     assert s["dry_run"] is False
 
@@ -33,6 +34,7 @@ def test_persisted_values_restored():
         "species_subfolders": False,
         "sharpness": True,
         "exif_fallback": False,
+        "name_birds": False,
     }
     s = resolve_startup_settings(cfg)
     assert s["last_source"] == r"D:\Cam\June"
@@ -44,6 +46,7 @@ def test_persisted_values_restored():
     assert s["species_subfolders"] is False
     assert s["sharpness"] is True
     assert s["exif_fallback"] is False
+    assert s["name_birds"] is False
 
 
 def test_move_and_dry_run_always_off_even_if_persisted():

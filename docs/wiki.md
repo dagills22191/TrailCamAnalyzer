@@ -36,45 +36,40 @@ TrailCam Sorter automatically identifies animals in trail camera photos and vide
 - Identifies 2,000+ species trained on 65M images (MegaDetector + EfficientNet V2 ensemble)
 - Runs entirely on CPU — no GPU required
 - Non-destructive by default (copy mode)
-- Works on burst sequences: classifies one representative image per trigger event, then applies the same label to all files in that burst
+- Names birds with BioCLIP 2, choosing among the birds that occur in your state or country
+- Looks at every photo and video itself
 - No cloud upload — all inference runs locally
 
 ---
 
 ## How It Works
 
-The pipeline has four phases, each timed and reported in `_sort_report.json`:
-
 ```
-1. group_events     Scan source folder → parse filenames/EXIF → group into trigger events
-2. load_model       Load SpeciesNet weights (downloads ~1 GB on first run)
-3. inference        Classify one representative image per event with SpeciesNet
-4. sort_files       Copy/move every file in each event to its output folder
+1. scan             Find photos and videos, read each file's capture time
+2. load_model       Load the models, only if some file has no saved result
+3. inference        Find each animal, identify it, and name it if it is a bird
+4. sort_files       Copy or move each file to its folder
 ```
 
-### Event grouping
+### Capture time
 
-A "trigger event" is a cluster of files sharing the same timestamp base (e.g., `20240615_083012.jpg`, `20240615_083012_1.jpg`, `20240615_083012.mp4`). The sorter treats the whole cluster as a single unit and applies one species label to all of them.
+Each file is named from its own time: the `YYYYMMDD_HHMMSS` filename, else the EXIF capture date, else the file's modified time.
 
-**Timestamp sources (in priority order):**
-1. Filename — `YYYYMMDD_HHMMSS` pattern
-2. EXIF capture date (if `--use-exif-timestamps` is on, which is the default)
-3. File modified time (final fallback)
+### Identification
 
-### Representative image selection
+- MegaDetector finds the animals, and SpeciesNet identifies each one separately.
+- Birds go to BioCLIP 2, which picks among the birds listed for your state or country. A name is used only at 70% or more; otherwise the bird stays in `Bird`.
+- Videos are identified from three of their own frames, then six more if nothing was found. A brief visitor can still be missed.
 
-For each event, one image is chosen for classification:
-- Prefers still images over video
-- If `--sharpest` is enabled, scores each image using Laplacian variance (blur detection via OpenCV) and picks the sharpest
-- Otherwise picks the first image in the event
+### Folder choice
 
-### Video-only events
+A photo with several species gets one copy, filed under the least common one, with every name in the filename. Vague results go to `Bird`, `Squirrel`, `Mammal` or `Other Animal`.
 
-Some events contain only video files (no still image). These are matched to the nearest confidently classified image event within 60 seconds. If no match is found, they go to `Unmatched Videos/`.
+### Saved results
 
-The `--video-match-mode` flag controls matching strategy:
-- `nearest` (default) — match by smallest timestamp delta, up to 60 s
-- `minute` (legacy) — match by shared minute bucket
+Results are stored per file, by content, in `%LOCALAPPDATA%\TrailCamSorter\results.db`. Sorting the same files again, or with a different confidence or region, needs no new identification. Deleting that file is safe.
+
+**When names improve:** if a later run gives a file a better name, the app moves its own earlier copy to the new folder instead of making a second one. It never moves a named file back to a vague folder, and it leaves files you moved or renamed yourself where they are.
 
 ---
 
@@ -108,6 +103,7 @@ python trailcam_sorter.py
 | Package | Purpose |
 |---|---|
 | `speciesnet` | Google's species classification model (pulls in PyTorch, MegaDetector, etc.) |
+| `open_clip_torch` | Runs BioCLIP 2, which names birds |
 | `customtkinter` | Modern GUI framework |
 | `opencv-python` | Sharpness scoring (blur detection) |
 
@@ -115,11 +111,12 @@ python trailcam_sorter.py
 
 ## First Run — Model Download
 
-On first launch the app downloads ~1 GB of model weights automatically. No Kaggle or HuggingFace account is required.
+On the first sort the app downloads ~2.6 GB of model weights automatically. No Kaggle or HuggingFace account is required.
 
 **What gets downloaded:**
 - ~220 MB — SpeciesNet classifier weights (EfficientNet V2), from HuggingFace
 - ~670 MB — MegaDetector detector weights (YOLOv5), from GitHub
+- ~1.7 GB — BioCLIP 2, from HuggingFace (skipped when **Name bird species** is off)
 
 **Cache location:** `%USERPROFILE%\.cache\huggingface\hub\` and `%USERPROFILE%\.cache\kagglehub\`
 
@@ -149,39 +146,27 @@ python trailcam_sorter.py   # from source
 # or use the Start Menu shortcut after installing
 ```
 
-### Basic Mode (default)
+### Options
 
-Shows the essential controls:
-- **Source folder** — folder to scan
-- **Output folder** — where sorted files go (default: `~/TrailCamAnimals`)
-- **Scan subfolders** — recursive scan toggle
-- **Copy / Move** — non-destructive copy (default) or move
-- **Dry Run** — preview what would happen without touching files
-- **Country / Region** — optional geofencing for improved accuracy
-- **Confidence threshold** — minimum score to accept a classification (default: 0.4)
-
-### Advanced Mode
-
-Toggle the Advanced switch to expose:
-- **Species subfolders** — on by default; off puts all files flat in the output folder
-- **Sharpest frame** — keep only the clearest image from each burst
-- **EXIF timestamp fallback** — enabled by default; disable for strict filename-only parsing
-- **Event merge window** — group events within N seconds of each other
-- **Exact dedupe** — skip byte-identical files
-- **Confidence profile** — presets: Conservative (0.60), Balanced (0.40), Recall (0.25)
-- **Video match mode** — Nearest (default) or Minute (legacy)
-- **CSV report** — write species counts to a CSV file
-- **Checkpoint** — save/resume progress for long runs
+- **Source / Output folder**, **Scan subfolders**, **Copy / Move**, **Dry Run**
+- **Country / Region** — which animals and birds are possible. Birds are named only when a country is set
+- **Confidence threshold** — minimum score to accept a result (default: 0.4)
+- **Name bird species** — on by default
+- **Species subfolders** — off puts all files flat in the output folder
+- **Pick sharpest frame** — keep only the clearest photo per camera and second
+- **EXIF/modified-time fallback** — for files without a timestamp in the name
+- **Skip exact duplicates** — skip byte-identical files
+- **Write CSV report**, **Processing** (CPU or GPU)
 
 ### Tabs
 
 - **Log** — streaming output during a run; shows model load, download progress, inference progress, and any errors
-- **Preview** — live representative-image preview updates as inference runs (shows the best wildlife image found so far)
+- **Preview** — a recent photo with an animal in it, updated as the run goes
 - **Summary** — appears after a run completes with species counts and timing
 
 ### Cancel behavior
 
-Clicking Cancel during inference shows an amber warning — inference on the current batch cannot be interrupted mid-way. The cancel takes effect after the current batch finishes.
+Cancel takes effect after the files being worked on finish. Loading the models cannot be interrupted. Finished identifications are kept, so the next run continues from there.
 
 ---
 
@@ -209,9 +194,8 @@ python trailcam_sorter.py "D:/TrailCam/June2024" --no-subfolders
 # Top-level only (no recursive scan)
 python trailcam_sorter.py "D:/TrailCam/June2024" --no-recursive
 
-# Deduplicate + checkpoint for long runs
-python trailcam_sorter.py "D:/TrailCam/June2024" --dedupe-exact \
-  --checkpoint-file sort.json --resume-from-checkpoint
+# Skip exact duplicates
+python trailcam_sorter.py "D:/TrailCam/June2024" --dedupe-exact
 
 # CSV report
 python trailcam_sorter.py "D:/TrailCam/June2024" --report-csv summary.csv
@@ -237,17 +221,16 @@ python trailcam_sorter.py "D:/TrailCam/June2024" --verbose
 | `--no-subfolders` | off | Put all files flat in output folder |
 | `--no-recursive` | off | Scan top-level only, skip subfolders |
 | `--sharpest` | off | Keep only the sharpest image per burst (videos always included) |
-| `--video-match-mode` | `nearest` | Video-only matching: `nearest` or `minute` (legacy) |
+| `--no-bird-names` | off | File every bird as `Bird` |
 | `--use-exif-timestamps` | on | Use EXIF date/time when filename lacks a timestamp |
 | `--no-exif-timestamps` | — | Disable EXIF fallback; require strict timestamp filenames |
 | `--report-csv` | — | Path to write species/category counts CSV |
-| `--event-window-seconds` | `0` | Merge events within N seconds of each other |
 | `--dedupe-exact` | off | Skip byte-identical files by content hash |
-| `--checkpoint-file` | — | JSON file for saving/loading completed event keys |
-| `--resume-from-checkpoint` | off | Skip events already in checkpoint file |
 | `--dry-run` | off | Preview only — no files created or moved |
 | `-v`, `--verbose` | off | Per-file debug output |
 | `--version` | — | Print version and exit |
+
+Retired in 1.5, accepted but ignored: `--video-match-mode`, `--event-window-seconds`, `--checkpoint-file`, `--resume-from-checkpoint`.
 
 ---
 
@@ -273,9 +256,9 @@ python trailcam_sorter.py "D:/TrailCam/June2024" --verbose
 
 Special folders:
 - **`Review/`** — low-confidence results and classification failures
-- **`Blank/`** — photos where no animal was found (worth a quick look; blurred or shadowed animals can be missed)
-- **`Unmatched Videos/`** — videos with no identified photo within 60 seconds
-- **`_sort_report.json`** — full run summary with species counts, timing, and per-event detail
+- **`Blank/`** — files where no animal was found (worth a quick look; small, blurred or brief visitors can be missed)
+- **`Bird/`, `Squirrel/`, `Mammal/`, `Other Animal/`** — the app could tell roughly what it was
+- **`_sort_report.json`** — full run summary with species counts, timing, and every animal found in each file
 - **`_sort_dashboard.html`** — optional visual summary generated by `scripts/render_sort_dashboard.py`
 
 ---
@@ -331,27 +314,15 @@ Enabled by default. Allows non-standard filenames like `DSCF0001.JPG` to still b
 | `balanced` | 0.40 | Default — good for most use cases |
 | `recall` | 0.25 | Maximizes detections, more false positives |
 
-### Checkpoint / Resume
-
-For large SD card imports that may take hours:
-
-```bash
-python trailcam_sorter.py "D:/Cam" \
-  --checkpoint-file "D:/cam_progress.json" \
-  --resume-from-checkpoint
-```
-
-The checkpoint file records completed event keys. If the run is interrupted, re-running with the same flags skips already-processed events.
-
 ### Exact Duplicate Detection
 
-`--dedupe-exact` computes an MD5 hash of each file's content and skips byte-identical files. Useful when importing from multiple SD cards that may overlap.
+`--dedupe-exact` computes a SHA-256 hash of each file's content and skips byte-identical files. Useful when importing from multiple SD cards that may overlap.
 
 ---
 
 ## Confidence & Routing
 
-Every classified event is routed based on its prediction score:
+Every file is routed based on its prediction score:
 
 | Condition | Destination |
 |---|---|
@@ -359,7 +330,6 @@ Every classified event is routed based on its prediction score:
 | Score < threshold | `Review/` |
 | Blank frame detected | `Blank/` |
 | Classification failure | `Review/` |
-| Video-only, no nearby image event | `Unmatched Videos/` |
 | Human / Vehicle detected | `Human/` or `Vehicle/` |
 
 ---
@@ -368,29 +338,12 @@ Every classified event is routed based on its prediction score:
 
 All scripts live in `scripts/`.
 
-### `benchmark_sorter.py` — Performance measurement
+### `benchmark_sorter.py`
+
+Times a full identification run. Nothing is copied and saved results are not used.
 
 ```bash
-# Fast benchmark (first 200 representative images)
-python scripts/benchmark_sorter.py "D:/TrailCam/June2024"
-
-# Full benchmark with JSON report
-python scripts/benchmark_sorter.py "D:/TrailCam/June2024" \
-  --full-inference --report-json "D:/TrailCam/benchmark.json"
-```
-
-Output includes CPU/GPU info, event counts, per-phase timing, and inference throughput (images/sec).
-
-### `compare_video_match_modes.py` — A/B comparison
-
-Compare `nearest` vs `minute` video-only matching on your dataset before committing to one:
-
-```bash
-python scripts/compare_video_match_modes.py "D:/TrailCam/June2024"
-
-# With geofencing and CSV export
-python scripts/compare_video_match_modes.py "D:/TrailCam/June2024" \
-  --country USA --region VA --csv "D:/TrailCam/compare.csv"
+python scripts/benchmark_sorter.py "D:/TrailCam/June2024" --country USA --region VA --device gpu --report-json bench.json
 ```
 
 ### `render_sort_dashboard.py` — HTML dashboard
@@ -435,42 +388,27 @@ Every non-dry run writes `_sort_report.json` to the output folder:
 
 ```json
 {
-  "generated": "2026-06-10T12:34:56.789012",
-  "total_events": 1964,
-  "total_files_sorted": 1803,
+  "generated": "2026-12-26T16:39:01",
+  "version": "1.5.0",
+  "total_files_sorted": 471,
   "summary": {
-    "classified_image_events": 1357,
-    "video_only_events": 607,
-    "exif_derived_events": 112,
-    "mtime_derived_events": 24,
-    "exact_duplicates_skipped": 31
+    "files_scanned": 471, "photos": 350, "videos": 121,
+    "files_with_a_bird_named": 4, "moved_to_a_better_folder": 0,
+    "results_reused": 0, "less_sharp_burst_photos_left_out": 0, "unreadable": 0
   },
-  "timings_seconds": {
-    "group_events": 2.43,
-    "load_model": 8.11,
-    "inference": 1282.20,
-    "sort_files": 14.88,
-    "total_pipeline": 1308.01
-  },
-  "video_matching": {
-    "video_only_events": 607,
-    "video_matched_nearest": 521,
-    "video_matched_minute": 0,
-    "video_unmatched": 86
-  },
-  "event_key_sources": {
-    "filename_events": 1828,
-    "exif_derived_events": 112,
-    "mtime_derived_events": 24
-  },
-  "duplicate_handling": {
-    "exact_duplicates_skipped": 31
-  },
-  "species_counts": {
-    "White-Tailed Deer": 611,
-    "Review": 94
-  },
-  "event_details": []
+  "timings_seconds": { "scan": 0.2, "load_model": 7.7, "inference": 95.5, "sort_files": 3.6, "total_pipeline": 107.1 },
+  "event_key_sources": { "filename_events": 0, "exif_derived_events": 310, "mtime_derived_events": 90 },
+  "duplicate_handling": { "exact_duplicates_skipped": 0, "already_sorted_skipped": 0 },
+  "species_counts": { "White-Tailed Deer": 172, "Blank": 77 },
+  "files": [
+    {
+      "file": "Cam1/DSCF0001.JPG",
+      "animals": [ { "name": "White-Tailed Deer", "confidence": 0.992 } ],
+      "result": "ok",
+      "action": "copy",
+      "output": "White-Tailed Deer/2024-06-15_08-30-12_White-Tailed Deer.jpg"
+    }
+  ]
 }
 ```
 
@@ -492,8 +430,11 @@ Tests live in `tests/` and cover:
 | `test_sharpness.py` | Blur detection, OpenCV fallback |
 | `test_grouping.py` | Event grouping logic |
 | `test_path_validation.py` | Output path safety checks |
-| `test_inference_batching.py` | Batch size and inference flow |
-| `test_preview_selection.py` | Representative image selection |
+| `test_labels.py` | Names, folders and species order |
+| `test_store.py` | Saved results |
+| `test_plan.py` | Copy, move and relabel decisions |
+| `test_identify.py` | Photo and video identification with stand-in models |
+| `test_nothing_lost.py` | Whole runs: every file sorted or counted |
 | `test_run_summary.py` | Summary card content |
 | `test_review_reclassifications.py` | Bulk reclassification script |
 | `test_dashboard.py` | Dashboard render |
@@ -503,18 +444,15 @@ Tests live in `tests/` and cover:
 
 ### Code structure
 
-Everything lives in a single file (`trailcam_sorter.py`) by design for easy distribution. Key sections:
-
-| Section | Description |
+| File | What it does |
 |---|---|
-| Constants / theme | Colors, version, UI palette |
-| `group_events()` | Scan + parse + cluster files into events |
-| `load_model()` | Download and initialize SpeciesNet |
-| `run_classifier_backend()` | Inference loop with progress callback |
-| `sort_files()` | Copy/move files to output with collision handling |
-| `run_sort()` | Orchestrates all four pipeline phases |
-| `TrailCamApp` | CustomTkinter GUI class |
-| `main()` | CLI entry point |
+| `trailcam_sorter.py` | GUI, command line, scanning, model download, `run_sort()` |
+| `tc_identify.py` | Runs the models over photos and videos |
+| `tc_birds.py` | Bird lists and the BioCLIP 2 matcher |
+| `tc_labels.py` | Turns raw results into names and folders (no models needed) |
+| `tc_plan.py` | Decides what to copy, move or leave alone, then does it |
+| `tc_store.py` | Saved results |
+| `tools/` | Regenerates `data/birds.json` and `data/bird_text.npz` |
 
 ---
 

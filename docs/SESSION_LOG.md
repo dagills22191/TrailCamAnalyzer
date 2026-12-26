@@ -2,6 +2,17 @@
 
 Newest first. Each entry cites its commits; `git log` is the full backstop.
 
+## 2026-12-26 — 1.5.0 built (not released)
+
+- **Birds get names:** BioCLIP 2 names each bird SpeciesNet finds, choosing from per-state and per-country lists made once with BirdNET's location model. SpeciesNet's own state list was unusable for birds (it lacked Carolina Wren in Virginia).
+- **Every file is identified by itself.** Videos use their own frames, so nearest-photo matching and `Unmatched Videos` are gone. Several species in a photo: one copy, under the less common one.
+- **Plain folder names**, saved results per file, and relabeling that moves only the app's own copies.
+- Blind-labeled checks: 34 of 35 names right on clear feeder birds; animals on the woods set 25 of 26 for both 1.4.3 and 1.5; people 28 of 28 (1.4.3: 26).
+- Of 24 videos filed as Blank, a 25-frame check found something in 2.
+- Sorting into a copy of the 1.4.3 output moved 694 files and added none. Full, part, full again: nothing moved.
+- Time on the GPU, first run: 471 files in 107 s (1.4.3: 47 s). Second run of 1,228 files: 8 s.
+- 7 videos on the feeder card are damaged and go to Review. They no longer make each run reload the models.
+
 ## 2026-12-26 — Review and 1.4.3 (released)
 
 - Top-down review: `docs/REVIEW_2026-12-26.md` (`8f959ef`).

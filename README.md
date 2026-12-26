@@ -1,31 +1,31 @@
 # TrailCam Sorter
 
-Automatically identifies animals in trail camera photos and videos using Google [SpeciesNet](https://github.com/google/speciesnet), then sorts the files into species-named folders with clean date-based filenames.
+Automatically identifies animals in trail camera photos and videos using Google [SpeciesNet](https://github.com/google/speciesnet), names birds with [BioCLIP 2](https://huggingface.co/imageomics/bioclip-2), then sorts the files into species-named folders with clean date-based filenames.
 
 ## What it does
 
 - Identifies 2000+ species (plus vehicles, birds, etc.) using Google SpeciesNet — runs on CPU, no GPU required
-- Classifies one representative image per trigger event, then applies the same label to every file in that burst (variants `_1`, `_2`, associated `.mp4`)
-- Matches video-only events to the nearest confidently classified image event (up to 60 seconds apart)
+- **Names birds** — a second model picks among the birds that really occur in your state or country, and leaves a bird in `Bird/` when it isn't sure
+- **Looks at every photo and video itself** — videos are identified from their own frames (three, then six more if nothing is found)
+- **Several species in one photo** — one copy, filed under the less common one, with every name in the filename
+- **Plain folder names** — a real species, or `Bird`, `Squirrel`, `Mammal` or `Other Animal` when that's all it can tell
 - Renames all output files to `yyyy-mm-dd_HH-MM-SS_Species Name.ext` for easy browsing and sorting
-- Puts frames with no animal in `Blank/` and videos with no matching photo in `Unmatched Videos/`, so nothing is silently left out
-- Safe to re-run on the same card: files already in the output are not copied again
+- Puts files with no animal found in `Blank/`, so nothing is silently left out. Skim that folder: a small or brief visitor can be missed
+- Safe to re-run on the same card: files already in the output are not copied again, and saved results make a repeat run take seconds
 - Routes uncertain or low-confidence results to a `Review/` folder for manual inspection
 - **Copy or move** — non-destructive copy by default, or move to save disk space
-- **Basic / Advanced GUI modes** — simple one-click interface by default; toggle Advanced for expert controls
 - **Species subfolders** — organises output into one folder per species, or dump flat into a single folder
 - **Geofencing** — optionally filter predictions by country and US state to improve accuracy in your region
 - **Confidence threshold** — tune how certain the model needs to be before filing a result (default 0.4)
 - **Sharpest frame selection** — when your camera fires bursts, scores each frame for sharpness and keeps only the clearest one
 - **EXIF timestamp fallback** — optionally use image EXIF capture date/time when filenames do not follow the expected timestamp pattern
 - **Recursive or top-level scan** — walk the full source folder tree, or scan only the top-level folder
-- **Event merge window** — group images shot within N seconds of each other into a single event
 - **Exact duplicate detection** — skip byte-identical files based on content hash to avoid redundant copies
-- **Checkpoint / resume** — save progress to a file and resume interrupted runs without reprocessing completed events
+- **Pick up where it stopped** — results are saved as they are made, so a cancelled run continues instead of starting over
 - **CSV summary report** — optionally write species/category counts to a CSV for spreadsheet analysis
 - **Dry run mode** — preview exactly what would be copied/moved without touching any files
 - **Verbose logging** — per-file debug output for troubleshooting
-- Saves a `_sort_report.json` summary with species counts and per-event details
+- Saves a `_sort_report.json` summary with species counts and every animal found in each file
 
 **Output structure:**
 ```
@@ -50,6 +50,13 @@ Automatically identifies animals in trail camera photos and videos using Google 
 
 ## Upgrading
 
+### To v1.5.0
+
+- The first run downloads about 1.7 GB more, for bird names. Turn off **Name bird species** to skip it.
+- Pick a country (and a state in the USA). Without one, birds are not named.
+- Sort an old card again into the same output folder to give its `Bird` and Latin-named files their new names. If a later run gives a file a better name, the app moves its own earlier copy to the new folder instead of making a second one. It never moves a named file back to a vague folder, and it leaves files you moved or renamed yourself where they are.
+- `Unmatched Videos/` is no longer used.
+
 ### v1.3.0 → v1.3.1 (recommended)
 
 v1.3.1 fixes a first-run model download issue where the download could hang silently with no progress shown. If you installed v1.3.0 and experienced a freeze at "Loading model…" with no network activity, upgrade to v1.3.1.
@@ -66,13 +73,14 @@ To upgrade: download and run the new `TrailCamSorter-Setup.exe` — no uninstall
 
 - **Windows installer users:** no Python or conda needed — the installer bundles everything
 - **From source:** [Miniconda](https://docs.anaconda.com/miniconda/) or Anaconda (Python 3.11)
-- ~1 GB disk space for model weights (downloaded automatically on first run to `~/.cache/kagglehub/`)
+- ~3 GB disk space for model weights (downloaded automatically on first run to `~/.cache/huggingface/` and `~/.cache/kagglehub/`)
 - GPU optional — runs fine on CPU at ~1–3 sec/image
 
 **Python dependencies** (installed via pip):
 | Package | Purpose |
 |---|---|
 | `speciesnet` | Google's species classification model (pulls in PyTorch, MegaDetector, etc.) |
+| `open_clip_torch` | Runs BioCLIP 2, which names birds |
 | `customtkinter` | Modern GUI framework |
 | `opencv-python` | Sharpness scoring (blur detection) |
 
@@ -80,7 +88,7 @@ To upgrade: download and run the new `TrailCamSorter-Setup.exe` — no uninstall
 
 ### Option A: Windows installer (recommended)
 
-Download `TrailCamSorter-Setup.exe` from the [Releases](../../releases) page and run it. The setup wizard installs the app to Program Files, creates a Start Menu shortcut, and registers an uninstaller. No Python or conda required. Model weights (~1 GB) are downloaded on first run.
+Download `TrailCamSorter-Setup.exe` from the [Releases](../../releases) page and run it. The setup wizard installs the app to Program Files, creates a Start Menu shortcut, and registers an uninstaller. No Python or conda required. Model weights (~3 GB) are downloaded on first run.
 
 ### Option B: From source
 
@@ -130,7 +138,7 @@ Notes:
 python trailcam_sorter.py
 ```
 
-Basic mode includes core controls (scan subfolders, move/copy, dry run), plus geofencing (country/US region) and confidence threshold. Advanced mode exposes expert options like species subfolders, sharpest-frame selection, and EXIF fallback.
+Set a country (and US state) so the app knows which birds and animals are possible. Hover over any option for what it does.
 
 **Command line:**
 ```bash
@@ -140,8 +148,8 @@ python trailcam_sorter.py "D:/TrailCam/June2024" --dry-run
 # Copy files with optional geofencing
 python trailcam_sorter.py "D:/TrailCam/June2024" --country USA --region VA
 
-# Use legacy minute-based video-only matching (rollout safety switch)
-python trailcam_sorter.py "D:/TrailCam/June2024" --video-match-mode minute
+# File every bird as "Bird" (skips the bird model)
+python trailcam_sorter.py "D:/TrailCam/June2024" --no-bird-names
 
 # Move instead of copy, custom output folder, lower confidence threshold
 python trailcam_sorter.py "D:/TrailCam/June2024" --move -o "E:/Sorted" --confidence 0.3
@@ -164,14 +172,8 @@ python trailcam_sorter.py "D:/TrailCam/June2024" --no-exif-timestamps
 # Also write a species/category CSV summary for spreadsheets
 python trailcam_sorter.py "D:/TrailCam/June2024" --report-csv "D:/TrailCam/sort-summary.csv"
 
-# Merge adjacent timestamp events that are within 30 seconds
-python trailcam_sorter.py "D:/TrailCam/June2024" --event-window-seconds 30
-
 # Skip exact duplicate files by content hash
 python trailcam_sorter.py "D:/TrailCam/June2024" --dedupe-exact
-
-# Resume long runs from a local checkpoint file
-python trailcam_sorter.py "D:/TrailCam/June2024" --checkpoint-file "D:/TrailCam/sort-checkpoint.json" --resume-from-checkpoint
 
 # Flat output — all files in one folder, no species subfolders
 python trailcam_sorter.py "D:/TrailCam/June2024" --no-subfolders
@@ -200,51 +202,28 @@ optional:
   --move              Move files instead of copying
   --no-subfolders     Put all files flat in the output folder instead of species subfolders
   --no-recursive      Scan only the top-level source folder; ignore subfolders
-  --sharpest          Copy only the sharpest frame per burst (blur detection). Videos always included.
-  --video-match-mode  Video-only match strategy: nearest (default) or minute (legacy)
+  --no-bird-names     Do not name bird species; file every bird as Bird
+  --sharpest          Copy only the sharpest photo per camera and second. Videos always included.
   --use-exif-timestamps
                       Use image EXIF date/time when filenames don't match expected timestamp format (default: on)
   --no-exif-timestamps
                       Advanced: disable fallback and require strict timestamp-style filenames only
   --report-csv        Optional path to write species/category counts CSV
-  --event-window-seconds
-                      Merge adjacent timestamp events within this many seconds (default: 0, disabled)
   --dedupe-exact      Skip exact duplicate files based on content hash
-  --checkpoint-file   Optional checkpoint JSON path for completed event keys
-  --resume-from-checkpoint
-                      Skip events already listed in --checkpoint-file
   --dry-run           Preview without touching any files
   -v, --verbose       Debug output
-```
 
-## Evaluation script (A/B comparison)
-
-Use this helper to compare video-only assignments between legacy `minute` mode and new `nearest` mode on the same dataset.
-
-```bash
-python scripts/compare_video_match_modes.py "D:/TrailCam/June2024"
-
-# optional geofencing + CSV output for manual audit
-python scripts/compare_video_match_modes.py "D:/TrailCam/June2024" --country USA --region VA --csv "D:/TrailCam/compare.csv"
+retired in 1.5 (accepted, but ignored):
+  --video-match-mode, --event-window-seconds, --checkpoint-file, --resume-from-checkpoint
 ```
 
 ## Benchmark script
 
-Use this helper to measure performance and record hardware metadata (CPU/GPU), event counts, and timing breakdown.
+Times a full identification run. Nothing is copied and saved results are not used.
 
 ```bash
-# fast benchmark (classifies first 200 representative images)
-python scripts/benchmark_sorter.py "D:/TrailCam/June2024"
-
-# full benchmark, persist JSON report
-python scripts/benchmark_sorter.py "D:/TrailCam/June2024" --full-inference --report-json "D:/TrailCam/benchmark.json"
+python scripts/benchmark_sorter.py "D:/TrailCam/June2024" --country USA --region VA --device gpu --report-json bench.json
 ```
-
-The benchmark report includes:
-- CPU and GPU details
-- total files/events/representative images
-- per-phase timing (`group_events`, `load_model`, `inference`, `sort_files`)
-- total elapsed time and inference throughput
 
 ## Local dashboard script
 
@@ -293,7 +272,9 @@ Use `--no-exif-timestamps` to force strict filename-only behavior.
 
 ## Notes
 
-- Model weights are cached in `~/.cache/kagglehub/` after the first run
+- Model weights are cached in `~/.cache/huggingface/` and `~/.cache/kagglehub/` after the first run
+- Saved results live in `%LOCALAPPDATA%\TrailCamSorter\results.db`. Deleting that file is safe; the next run identifies everything again
+- **When names improve:** if a later run gives a file a better name, the app moves its own earlier copy to the new folder instead of making a second one. It never moves a named file back to a vague folder, and it leaves files you moved or renamed yourself where they are.
 - SpeciesNet covers 2000+ species trained on 65M images (MegaDetector + EfficientNet V2 ensemble)
 - On Windows, run inside a `conda activate trailcam` session or use the full Python path
 - **Geofencing** (`--country`/`--region`) applies a geographic range prior from wildlife databases. Use ISO 3166-1 alpha-3 codes for country (e.g. `USA`, not `US`) and 2-letter state abbreviations for region (e.g. `VA`, not `US-VA`). Region is only supported for USA. Leaving both blank is safe.
@@ -308,41 +289,32 @@ Each non-dry run writes `_sort_report.json` to the output folder.
 
 ```json
 {
-  "generated": "2026-06-10T12:34:56.789012",
-  "total_events": 1964,
-  "total_files_sorted": 1803,
+  "generated": "2026-12-26T16:39:01",
+  "version": "1.5.0",
+  "total_files_sorted": 471,
   "summary": {
-    "classified_image_events": 1357,
-    "video_only_events": 607,
-    "exif_derived_events": 112,
-    "mtime_derived_events": 24,
-    "exact_duplicates_skipped": 31
+    "files_scanned": 471, "photos": 350, "videos": 121,
+    "files_with_a_bird_named": 4, "moved_to_a_better_folder": 0,
+    "results_reused": 0, "less_sharp_burst_photos_left_out": 0, "unreadable": 0
   },
-  "timings_seconds": {
-    "group_events": 2.43,
-    "load_model": 8.11,
-    "inference": 1282.20,
-    "sort_files": 14.88,
-    "total_pipeline": 1308.01
-  },
-  "video_matching": {
-    "video_only_events": 607,
-    "video_matched_nearest": 521,
-    "video_matched_minute": 0,
-    "video_unmatched": 86
-  },
-  "event_key_sources": {
-    "filename_events": 1828,
-    "exif_derived_events": 112,
-    "mtime_derived_events": 24
-  },
-  "duplicate_handling": {
-    "exact_duplicates_skipped": 31
-  },
-  "species_counts": {
-    "Odocoileus Virginianus": 611,
-    "Review": 94
-  },
-  "event_details": []
+  "timings_seconds": { "scan": 0.2, "load_model": 7.7, "inference": 95.5, "sort_files": 3.6, "total_pipeline": 107.1 },
+  "event_key_sources": { "filename_events": 0, "exif_derived_events": 310, "mtime_derived_events": 90 },
+  "duplicate_handling": { "exact_duplicates_skipped": 0, "already_sorted_skipped": 0 },
+  "species_counts": { "White-Tailed Deer": 172, "Blank": 77 },
+  "files": [
+    {
+      "file": "Cam1/DSCF0001.JPG",
+      "animals": [ { "name": "White-Tailed Deer", "confidence": 0.992 } ],
+      "result": "ok",
+      "action": "copy",
+      "output": "White-Tailed Deer/2024-06-15_08-30-12_White-Tailed Deer.jpg"
+    }
+  ]
 }
 ```
+
+## Credits
+
+- [SpeciesNet](https://github.com/google/speciesnet) and MegaDetector find and identify animals.
+- [BioCLIP 2](https://huggingface.co/imageomics/bioclip-2) (Imageomics Institute, MIT license) names birds.
+- The lists of birds per state and country were made with the [BirdNET](https://github.com/birdnet-team) location model (Cornell Lab of Ornithology and Chemnitz University of Technology).

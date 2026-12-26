@@ -10,23 +10,14 @@ from scripts.render_sort_dashboard import render_dashboard_html
 def test_render_dashboard_html_contains_core_sections():
     report = {
         "generated": "2026-06-10T12:00:00",
-        "total_events": 10,
         "total_files_sorted": 12,
         "summary": {
-            "classified_image_events": 8,
-            "video_only_events": 2,
-            "exif_derived_events": 1,
-            "mtime_derived_events": 0,
+            "files_scanned": 12,
+            "files_with_a_bird_named": 8,
         },
         "species_counts": {
             "Odocoileus Virginianus": 9,
             "Review": 3,
-        },
-        "video_matching": {
-            "video_only_events": 2,
-            "video_matched_nearest": 2,
-            "video_matched_minute": 0,
-            "video_unmatched": 0,
         },
         "event_key_sources": {
             "filename_events": 9,
@@ -47,7 +38,7 @@ def test_render_dashboard_html_contains_core_sections():
     assert "TrailCam Sort Dashboard" in html
     assert "Files Sorted" in html
     assert "Odocoileus Virginianus" in html
-    assert "Video Matching Metric" in html
+    assert "Birds Named" in html and "files with a bird named" in html
     assert "Timing Phase" in html
 
 
@@ -59,11 +50,9 @@ def test_render_dashboard_main_like_write(tmp_path):
         json.dumps(
             {
                 "generated": "2026-06-10T12:00:00",
-                "total_events": 1,
                 "total_files_sorted": 1,
-                "summary": {"classified_image_events": 1},
+                "summary": {"files_scanned": 1},
                 "species_counts": {"Review": 1},
-                "video_matching": {},
                 "event_key_sources": {},
                 "timings_seconds": {},
             }

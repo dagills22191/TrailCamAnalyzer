@@ -13,14 +13,12 @@ def _result(**overrides):
         output=Path("/out"),
         dry_run=False,
         total_files_scanned=10,
-        total_events=4,
-        classified_image_events=3,
-        video_only_events=1,
+        photos=9,
+        videos=1,
         total_files_sorted=142,
         species_counts={"Deer": 88, "Raccoon": 31, "Blank": 18, "Review": 5},
         review_files=5,
         phase_timings={"total_pipeline": 47.4, "inference": 41.2},
-        video_matching={},
         event_key_sources={},
     )
     base.update(overrides)
@@ -76,3 +74,13 @@ def test_empty_result_with_missing_timing_keys_does_not_raise():
     assert s["rows"] == []
     assert s["total"] == 0
     assert s["timing"] == "time: 0s (inference 0s)"
+
+
+def test_notes_cover_every_file_that_was_not_simply_sorted():
+    notes = "\n".join(format_run_summary(_result(
+        birds_named=7, relabeled=6, already_sorted_skipped=5, exact_duplicates_skipped=4,
+        burst_photos_left_out=3, unreadable=2, results_reused=1, notices=["birds not named this time"],
+    ))["notes"])
+    for text in ("birds not named", "bird named: 7", "18 in Blank", "better folder: 6", "not copied again: 5",
+                 "duplicates skipped: 4", "left out: 3", "read or copied: 2", "reused: 1"):
+        assert text in notes

@@ -9,11 +9,11 @@
 
 from PyInstaller.utils.hooks import collect_all
 
-datas = []
+datas = [('..\\data\\birds.json', 'data'), ('..\\data\\bird_text.npz', 'data')]
 binaries = []
 hiddenimports = []
 
-for pkg in ['customtkinter', 'speciesnet', 'yolov5']:
+for pkg in ['customtkinter', 'speciesnet', 'yolov5', 'open_clip']:
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b

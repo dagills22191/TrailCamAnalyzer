@@ -1,9 +1,9 @@
 """
-Trail Cam Sorter - Identify species with Google SpeciesNet and sort files.
+Trail Cam Sorter - Identify species with Google SpeciesNet, name birds with BioCLIP 2, and sort files.
 
 Requirements
 ------------
-    pip install speciesnet customtkinter
+    pip install -r requirements.txt
 
 Hardware: runs on CPU by default. If an NVIDIA GPU is detected, the app offers
 to use it (CUDA) for much faster identification, with automatic CPU fallback if
@@ -37,17 +37,22 @@ import subprocess
 import sys
 import threading
 import time
-from collections import defaultdict
-from dataclasses import dataclass
+from collections import Counter, defaultdict
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Literal, Optional
+from typing import Callable, Optional
+
+import tc_labels
+import tc_plan
+import tc_store
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 
-__version__ = "1.4.3"
+__version__ = "1.5.0"
 
 # Amber accent used to signal a pending cancel (progress bar + status text).
 # Status accents, as (light, dark) so they re-theme with appearance mode.
@@ -124,12 +129,7 @@ US_STATES = [
 ]
 VIDEO_EXTS = {".mp4", ".avi", ".mov", ".mkv"}
 ALL_EXTS = IMAGE_EXTS | VIDEO_EXTS
-VIDEO_MATCH_MAX_GAP_SECONDS = 60
-VIDEO_MATCH_MODES = ("nearest", "minute")
-# Holding folders for files with no identified animal. Always real subfolders,
-# even in flat-output mode, so they never mix with identified photos.
-BLANK_FOLDER = "Blank"
-UNMATCHED_VIDEO_FOLDER = "Unmatched Videos"
+VIDEO_MATCH_MODES = ("nearest", "minute")  # retired in 1.5; still accepted
 CLASSIFIER_BACKENDS = ("speciesnet",)
 # Processing-device preference. 'auto' = use the GPU if usable, else CPU.
 DEVICE_CHOICES = ("auto", "cpu", "gpu")
@@ -157,7 +157,6 @@ LOG_FMT_SHORT = "%(asctime)s  %(message)s"
 CONFIG_PATH = Path.home() / ".trailcam_sorter.json"
 # Longest side (px) kept for live-preview images; the UI scales down to fit.
 PREVIEW_MAX_SIDE = 1600
-INFERENCE_BATCH_SIZE = 50
 
 
 def load_config() -> dict:
@@ -231,6 +230,7 @@ def resolve_startup_settings(config: dict) -> dict:
         "exif_fallback": _as_bool(config.get("exif_fallback"), True),
         "dedupe_exact": _as_bool(config.get("dedupe_exact"), False),
         "write_csv": _as_bool(config.get("write_csv"), False),
+        "name_birds": _as_bool(config.get("name_birds"), True),
         "device": device,
         # Action toggles always start in the safe state, never persisted.
         "move": False,
@@ -257,43 +257,9 @@ def fit_preview_size(img_w: int, img_h: int, box_w: int, box_h: int) -> tuple[in
     return max(1, round(img_w * scale)), max(1, round(img_h * scale))
 
 
-def load_checkpoint(checkpoint_path: Path) -> set[str]:
-    """Load completed event keys from a checkpoint file."""
-    if not checkpoint_path.is_file():
-        return set()
-    try:
-        payload = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-        keys = payload.get("completed_event_keys", []) if isinstance(payload, dict) else []
-        return {str(k) for k in keys}
-    except Exception:
-        return set()
-
-
-def save_checkpoint(checkpoint_path: Path, event_keys: set[str]):
-    """Persist completed event keys to a checkpoint file."""
-    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "updated": datetime.now().isoformat(),
-        "completed_event_keys": sorted(event_keys),
-        "count": len(event_keys),
-    }
-    checkpoint_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-def sanitize_label(label: str) -> str:
-    """Turn a SpeciesNet label into a valid folder/file name.
-
-    Labels look like:  "mammalia;cervidae;odocoileus virginianus"
-    We take the most-specific (rightmost) part and title-case it.
-    """
-    parts = label.split(";")
-    name = parts[-1].strip()
-    name = re.sub(r'[<>:"/\\|?*]', "_", name)
-    return name.strip().title() if name else "Unknown"
-
 
 def read_exif_datetime(path: Path) -> Optional[datetime]:
     """Read image capture time from EXIF metadata, if present."""
@@ -393,95 +359,6 @@ def group_events(
     return dict(events)
 
 
-def merge_events_within_window(
-    events: dict[str, list[Path]],
-    event_source_map: Optional[dict[str, set[str]]] = None,
-    event_window_seconds: int = 0,
-) -> tuple[dict[str, list[Path]], Optional[dict[str, set[str]]]]:
-    """Merge adjacent events when timestamp gaps are within a configured window.
-
-    The merged event key remains the earliest key in the cluster.
-    """
-    if event_window_seconds <= 0 or len(events) <= 1:
-        return events, event_source_map
-
-    # The real pipeline only ever produces parseable YYYYMMDD_HHMMSS keys, so
-    # passthrough is normally empty. It guards direct/test callers (or any future
-    # key format) against silently dropping events whose key cannot be parsed
-    # into a timestamp — such events skip merging but are still carried through.
-    keyed: list[tuple[str, datetime]] = []
-    passthrough: dict[str, list[Path]] = {}
-    for key, files in events.items():
-        ts = parse_event_key_timestamp(key)
-        if ts is None:
-            passthrough[key] = files
-        else:
-            keyed.append((key, ts))
-
-    if not keyed:
-        return events, event_source_map
-
-    keyed.sort(key=lambda item: item[1])
-    merged_events: dict[str, list[Path]] = {}
-    merged_sources: Optional[dict[str, set[str]]] = {} if event_source_map is not None else None
-
-    current_key, last_ts = keyed[0]
-    current_files = list(events[current_key])
-    current_sources = set(event_source_map.get(current_key, set())) if event_source_map is not None else set()
-
-    for key, ts in keyed[1:]:
-        gap = (ts - last_ts).total_seconds()
-        if gap <= event_window_seconds:
-            current_files.extend(events[key])
-            if event_source_map is not None:
-                current_sources.update(event_source_map.get(key, set()))
-            last_ts = ts
-            continue
-
-        merged_events[current_key] = current_files
-        if merged_sources is not None:
-            merged_sources[current_key] = set(current_sources)
-
-        current_key, last_ts = key, ts
-        current_files = list(events[key])
-        current_sources = set(event_source_map.get(key, set())) if event_source_map is not None else set()
-
-    merged_events[current_key] = current_files
-    if merged_sources is not None:
-        merged_sources[current_key] = set(current_sources)
-
-    for key, files in passthrough.items():
-        merged_events[key] = files
-        if merged_sources is not None and event_source_map is not None:
-            merged_sources[key] = set(event_source_map.get(key, set()))
-
-    return merged_events, merged_sources
-
-
-def pick_representative(files: list[Path], use_sharpness: bool = False) -> Optional[Path]:
-    """Choose the single image to classify for this event group.
-
-    With use_sharpness=False (default): base image (no variant suffix) > lowest variant number.
-    With use_sharpness=True: returns the image with the highest Laplacian variance score.
-    Returns None for video-only groups.
-    """
-    images = [f for f in files if f.suffix.lower() in IMAGE_EXTS]
-    if not images:
-        return None
-
-    if use_sharpness and len(images) > 1 and is_cv2_available():
-        scored = [(score_sharpness(f), f) for f in images]
-        return max(scored, key=lambda x: x[0])[1]
-
-    def sort_key(p: Path):
-        m = EVENT_PATTERN.match(p.name)
-        variant = int(m.group(2)) if m and m.group(2) else -1
-        return variant
-
-    images.sort(key=sort_key)
-    return images[0]
-
-
 def score_sharpness(path: Path) -> float:
     """Return the Laplacian variance of an image as a sharpness score.
 
@@ -551,17 +428,24 @@ def format_run_summary(result: "RunResult") -> dict:
     if result.csv_report_path:
         reports.append(Path(result.csv_report_path).name)
 
-    notes: list[str] = []
-    blanks = result.species_counts.get(BLANK_FOLDER, 0)
-    unmatched = result.species_counts.get(UNMATCHED_VIDEO_FOLDER, 0)
-    if blanks or unmatched:
-        notes.append(
-            f"no animal identified: {blanks} blank, {unmatched} unmatched video — worth a quick look"
-        )
+    notes: list[str] = list(result.notices)
+    if result.birds_named:
+        notes.append(f"files with a bird named: {result.birds_named}")
+    blanks = result.species_counts.get(tc_labels.BLANK, 0)
+    if blanks:
+        notes.append(f"no animal found: {blanks} in Blank — worth a quick look")
+    if result.relabeled:
+        notes.append(f"moved to a better folder: {result.relabeled}")
     if result.already_sorted_skipped:
         notes.append(f"already in output, not copied again: {result.already_sorted_skipped}")
     if result.exact_duplicates_skipped:
         notes.append(f"exact duplicates skipped: {result.exact_duplicates_skipped}")
+    if result.burst_photos_left_out:
+        notes.append(f"less sharp burst photos left out: {result.burst_photos_left_out}")
+    if result.unreadable:
+        notes.append(f"could not be read or copied: {result.unreadable} — see the log")
+    if result.results_reused:
+        notes.append(f"identified earlier, results reused: {result.results_reused}")
 
     banner = ("dry_run", "DRY RUN — no files were moved.") if result.dry_run else None
 
@@ -720,10 +604,9 @@ def _resolve_pinned_model(log: logging.Logger) -> Path:
     return Path(snapshot_download(MODEL_HF_REPO, revision=MODEL_HF_REVISION))
 
 
-def load_model(log: logging.Logger, use_gpu: bool = False):
-    log.info("Loading SpeciesNet model (first run downloads ~1 GB of weights)...")
-    t0 = time.time()
-
+@contextmanager
+def download_progress(log: logging.Logger):
+    """Show model downloads in the log while the block runs."""
     # Intercept tqdm progress bars so kagglehub/huggingface download speed and
     # progress are visible in the Log tab instead of silently hanging.
     # kagglehub imports `from tqdm import tqdm` at module load time, so patching
@@ -826,15 +709,39 @@ def load_model(log: logging.Logger, use_gpu: bool = False):
         pass
 
     try:
-        import os as _os
-        # Select the processing device by gating GPU visibility. This must be set
-        # before speciesnet/torch are imported below, since torch reads it once at
-        # import. CPU mode (the default) also sidesteps GPU-probe hangs seen on
-        # some driver setups — the original reason this was forced CPU-only.
-        _os.environ["CUDA_VISIBLE_DEVICES"] = "0" if use_gpu else "-1"
-        # Suppress HuggingFace Windows symlink warning (cosmetic only).
-        _os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+        yield
+    finally:
+        # Restore real tqdm methods and requests.get so nothing else is affected
+        try:
+            if _real_tqdm_init is not None:
+                _real_tqdm.__init__ = _real_tqdm_init
+                _real_tqdm.update = _real_tqdm_update
+        except Exception:
+            pass
+        try:
+            if _real_requests_get is not None:
+                import requests as _requests
+                _requests.get = _real_requests_get
+        except Exception:
+            pass
 
+
+def set_device(use_gpu: bool) -> None:
+    """Select the device by gating GPU visibility, before torch looks for a GPU.
+
+    CPU mode also sidesteps GPU-probe hangs seen on some driver setups.
+    """
+    os.environ["CUDA_VISIBLE_DEVICES"] = "0" if use_gpu else "-1"
+    # Suppress HuggingFace Windows symlink warning (cosmetic only).
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+
+
+def load_model(log: logging.Logger, use_gpu: bool = False):
+    """Load SpeciesNet: its detector, classifier and rules."""
+    log.info("Loading SpeciesNet model (first run downloads ~1 GB of weights)...")
+    t0 = time.time()
+    set_device(use_gpu)
+    with download_progress(log):
         # Always download from the HuggingFace mirror. speciesnet's built-in
         # DEFAULT_MODEL points at Kaggle, which now requires an API key/account
         # to download — that is what caused the original first-run hang. The
@@ -861,162 +768,23 @@ def load_model(log: logging.Logger, use_gpu: bool = False):
                 log.info("Inference device: CPU")
         except Exception:
             log.info("Inference device: CPU")
-    finally:
-        # Restore real tqdm methods and requests.get so nothing else is affected
-        try:
-            if _real_tqdm_init is not None:
-                _real_tqdm.__init__ = _real_tqdm_init
-                _real_tqdm.update = _real_tqdm_update
-        except Exception:
-            pass
-        try:
-            if _real_requests_get is not None:
-                import requests as _requests
-                _requests.get = _real_requests_get
-        except Exception:
-            pass
-
     log.info("Model ready in %.1f s", time.time() - t0)
     return model
 
 
-# Labels that never represent an identified wild species (matched against the
-# sanitized, lower-cased most-specific label part).
-_NON_SPECIES_LABELS = {"blank", "unknown", "animal", "no cv result"}
-# Additionally suppressed from the live preview only: people and vehicles are
-# valid sort categories with their own folders, but should not be shown as the
-# preview's representative "confident wild animal".
-_PREVIEW_EXTRA_EXCLUDED = {"human", "person", "vehicle"}
+def load_rules(log: logging.Logger):
+    """Load only SpeciesNet's rules, for runs where every file has a saved result."""
+    from speciesnet.ensemble import SpeciesNetEnsemble
+    with download_progress(log):
+        return SpeciesNetEnsemble(str(_resolve_pinned_model(log)))
 
 
-def is_confident_species(
-    label: str,
-    score: float,
-    min_confidence: float,
-    *,
-    preview: bool = False,
-) -> bool:
-    """Return True when a prediction is a confident, identified wild-species ID.
-
-    Single source of truth shared by the live preview, file sorting (Review
-    routing), and video matching so the three stay in lockstep. A label is a
-    confident species when it is non-empty, scores >= min_confidence, does not
-    contain 'unknown', and its most-specific part is not a generic/non-species
-    label (blank, animal, no cv result). With preview=True, people and vehicles
-    are also excluded.
-    """
-    if not label or score < min_confidence:
-        return False
-    if "unknown" in label.lower():
-        return False
-    name = sanitize_label(label).lower()
-    if not name or name in _NON_SPECIES_LABELS:
-        return False
-    if preview and name in _PREVIEW_EXTRA_EXCLUDED:
-        return False
-    return True
-
-
-def select_preview_candidate(predictions: list[dict], min_confidence: float) -> Optional[dict]:
-    """Return the highest-confidence wildlife prediction in a batch for the live
-    preview, or None if the batch has no confident animal.
-
-    Uses is_confident_species (with preview=True, so human/vehicle are also
-    skipped). Ties resolve to the first seen.
-    """
-    best = None
-    best_score = -1.0
-    for pred in predictions:
-        label = pred.get("prediction", "") or ""
-        score = pred.get("prediction_score", 0.0) or 0.0
-        if not is_confident_species(label, score, min_confidence, preview=True):
-            continue
-        if score > best_score:
-            best = pred
-            best_score = score
-    return best
-
-
-def classify_images(
-    model,
-    image_paths: list[Path],
-    country: Optional[str],
-    region: Optional[str],
-    log: logging.Logger,
-    cancel_event: Optional[threading.Event] = None,
-    progress_callback: Optional[Callable[[float], None]] = None,
-    min_confidence: float = 0.0,
-    preview_callback: Optional[Callable[[dict], None]] = None,
-) -> dict[str, dict]:
-    """Run SpeciesNet on representative images in cancellable batches.
-
-    Processes image_paths in chunks of INFERENCE_BATCH_SIZE. Between chunks it
-    honours cancel_event (raising Cancelled) and reports the fraction of images
-    classified so far via progress_callback. Returns {filepath_str: prediction}.
-    """
-    total = len(image_paths)
-    log.info("Running SpeciesNet on %d images...", total)
-    t0 = time.time()
-
-    lookup: dict[str, dict] = {}
-    done = 0
-    for start in range(0, total, INFERENCE_BATCH_SIZE):
-        if cancel_event and cancel_event.is_set():
-            raise Cancelled()
-        chunk = image_paths[start:start + INFERENCE_BATCH_SIZE]
-        instances = [{"filepath": str(p)} for p in chunk]
-        kwargs: dict = {"instances_dict": {"instances": instances}}
-        if country:
-            kwargs["country"] = country
-        if region:
-            kwargs["admin1_region"] = region
-        results = model.predict(**kwargs)
-        batch_preds = results.get("predictions", [])
-        for pred in batch_preds:
-            lookup[pred["filepath"]] = pred
-        if preview_callback is not None:
-            candidate = select_preview_candidate(batch_preds, min_confidence)
-            if candidate is not None:
-                preview_callback(candidate)
-        done += len(chunk)
-        if progress_callback:
-            progress_callback(done / total if total else 1.0)
-
-    elapsed = time.time() - t0
-    log.info("Inference done in %.1f s  (%.2f s/image)",
-             elapsed, elapsed / max(total, 1))
-    return lookup
-
-
-def load_classifier_backend(backend: str, log: logging.Logger, use_gpu: bool = False):
-    """Load the configured classifier backend."""
-    if backend == "speciesnet":
-        return load_model(log, use_gpu=use_gpu)
-    raise ValueError(f"Unsupported classifier backend: {backend}")
-
-
-def classify_with_backend(
-    backend: str,
-    model,
-    image_paths: list[Path],
-    country: Optional[str],
-    region: Optional[str],
-    log: logging.Logger,
-    cancel_event: Optional[threading.Event] = None,
-    progress_callback: Optional[Callable[[float], None]] = None,
-    min_confidence: float = 0.0,
-    preview_callback: Optional[Callable[[dict], None]] = None,
-) -> dict[str, dict]:
-    """Dispatch classification to the configured backend implementation."""
-    if backend == "speciesnet":
-        return classify_images(
-            model, image_paths, country, region, log,
-            cancel_event=cancel_event,
-            progress_callback=progress_callback,
-            min_confidence=min_confidence,
-            preview_callback=preview_callback,
-        )
-    raise ValueError(f"Unsupported classifier backend: {backend}")
+def load_bird_encoder(log: logging.Logger, use_gpu: bool = False):
+    """Load BioCLIP 2, which names birds."""
+    from tc_birds import BirdEncoder
+    set_device(use_gpu)
+    with download_progress(log):
+        return BirdEncoder(log, use_gpu)
 
 
 # ---------------------------------------------------------------------------
@@ -1033,71 +801,23 @@ class RunResult:
     output: Path
     dry_run: bool
     total_files_scanned: int
-    total_events: int
-    classified_image_events: int
-    video_only_events: int
+    photos: int
+    videos: int
     total_files_sorted: int
     species_counts: dict[str, int]
     review_files: int
     phase_timings: dict[str, float]
-    video_matching: dict[str, int]
     event_key_sources: dict[str, int]
     exact_duplicates_skipped: int = 0
     already_sorted_skipped: int = 0
+    relabeled: int = 0
+    birds_named: int = 0
+    results_reused: int = 0
+    burst_photos_left_out: int = 0
+    unreadable: int = 0
+    notices: list[str] = field(default_factory=list)
     report_path: Optional[Path] = None
     csv_report_path: Optional[Path] = None
-    checkpoint_path: Optional[Path] = None
-
-
-def build_video_match_candidates(
-    rep_map: dict[str, Path],
-    predictions: dict[str, dict],
-    min_confidence: float,
-) -> tuple[dict[str, str], list[tuple[datetime, str, float]]]:
-    """Build matching candidates from confidently classified image events.
-
-    Returns (minute_species, nearest_candidates):
-    - minute_species: {minute_prefix: species} for legacy minute-bucket matching
-    - nearest_candidates: [(timestamp, species, score), ...] for nearest matching
-    """
-    minute_species: dict[str, str] = {}
-    candidates: list[tuple[datetime, str, float]] = []
-    for ek, rep in rep_map.items():
-        pred = predictions.get(str(rep), {})
-        lbl = pred.get("prediction", "")
-        sc = pred.get("prediction_score", 0.0) or 0.0
-        ts = parse_event_key_timestamp(ek)
-        if ts and is_confident_species(lbl, sc, min_confidence):
-            sp = sanitize_label(lbl)
-            minute_species[ek[:13]] = sp
-            candidates.append((ts, sp, float(sc)))
-    return minute_species, candidates
-
-
-def match_video_event(
-    event_key: str,
-    mode: str,
-    minute_species: dict[str, str],
-    candidates: list[tuple[datetime, str, float]],
-) -> tuple[Optional[str], Optional[float]]:
-    """Match a video-only event to a species using the selected strategy.
-
-    Returns (species, gap_seconds). gap_seconds is only set for nearest matches.
-    """
-    if mode == "minute":
-        return minute_species.get(event_key[:13]), None
-
-    event_ts = parse_event_key_timestamp(event_key)
-    if event_ts and candidates:
-        ranked = sorted(
-            candidates,
-            key=lambda c: (abs((c[0] - event_ts).total_seconds()), -c[2]),
-        )
-        best_ts, best_species, _ = ranked[0]
-        gap_s = abs((best_ts - event_ts).total_seconds())
-        if gap_s <= VIDEO_MATCH_MAX_GAP_SECONDS:
-            return best_species, gap_s
-    return None, None
 
 
 def compute_file_sha256(path: Path, chunk_size: int = 1024 * 1024) -> Optional[str]:
@@ -1140,234 +860,38 @@ def is_already_copied(src: Path, dst: Path, sample: int = 64 * 1024) -> bool:
     return digest is not None and digest == compute_file_sha256(dst)
 
 
-def sort_files(
-    events: dict[str, list[Path]],
-    predictions: dict[str, dict],
-    rep_map: dict[str, Path],
-    dest_root: Path,
-    min_confidence: float,
-    move: bool,
-    dry_run: bool,
-    log: logging.Logger,
-    subfolders: bool = True,
-    sharpness: bool = False,
-    dedupe_exact: bool = False,
-    video_match_mode: Literal["nearest", "minute"] = "nearest",
-    progress_callback: Optional[Callable[[float], None]] = None,
-    cancel_event: Optional[threading.Event] = None,
-    video_match_stats: Optional[dict[str, int]] = None,
-    dedupe_stats: Optional[dict[str, int]] = None,
-) -> dict[str, int]:
-    """Copy/move files into species subfolders, renamed to yyyy-mm-dd_HH-MM-SS_species.ext.
-
-    Blank predictions go to Blank/. Low-confidence/unknown go to Review/.
-    Files already present in the output from an earlier run are not copied again.
-    Video-only events are matched by the selected strategy:
-    - nearest: nearest confidently classified image event within VIDEO_MATCH_MAX_GAP_SECONDS
-    - minute: legacy minute-bucket matching
-    Videos with no match go to Unmatched Videos/.
-    Returns counter {species_folder: count}.
-    """
-    stats: dict[str, int] = defaultdict(int)
-    local_video_match_stats: dict[str, int] = {
-        "video_only_events": 0,
-        "video_matched_nearest": 0,
-        "video_matched_minute": 0,
-        "video_unmatched": 0,
-    }
-    action = shutil.move if move else shutil.copy2
-    verb = "MOVE" if move else "COPY"
-    reserved_destinations: set[str] = set()
-    seen_hashes: set[str] = set()
-    duplicates_skipped = 0
-    already_sorted = 0
-
-    # Build candidates for video-only matching from confidently classified image events.
-    minute_species, video_match_candidates = build_video_match_candidates(
-        rep_map, predictions, min_confidence,
-    )
-
-    total_events = len(events)
-    for i, (event_key, files) in enumerate(events.items()):
-        if cancel_event and cancel_event.is_set():
-            raise Cancelled()
-        if progress_callback:
-            progress_callback(0.85 + 0.15 * (i / max(total_events, 1)))
-
-        rep = rep_map.get(event_key)
-        if rep is None:
-            local_video_match_stats["video_only_events"] += 1
-            species_name, gap_s = match_video_event(
-                event_key, video_match_mode, minute_species, video_match_candidates,
-            )
-            if species_name:
-                if video_match_mode == "minute":
-                    local_video_match_stats["video_matched_minute"] += 1
-                    log.debug(
-                        "Event %s: video matched to '%s' by legacy minute bucket",
-                        event_key,
-                        species_name,
-                    )
-                else:
-                    local_video_match_stats["video_matched_nearest"] += 1
-                    log.debug(
-                        "Event %s: video matched to '%s' by nearest image event (%.0f sec gap)",
-                        event_key,
-                        species_name,
-                        gap_s,
-                    )
-
-            if not species_name:
-                local_video_match_stats["video_unmatched"] += 1
-                if video_match_mode == "minute":
-                    log.debug("Event %s: video-only, no image match within same minute", event_key)
-                else:
-                    log.debug(
-                        "Event %s: video-only, no image match within %d seconds",
-                        event_key,
-                        VIDEO_MATCH_MAX_GAP_SECONDS,
-                    )
-                species_name = UNMATCHED_VIDEO_FOLDER
-        else:
-            pred = predictions.get(str(rep), {})
-            label = pred.get("prediction", "")
-            score = pred.get("prediction_score", 0.0) or 0.0
-            species_name = sanitize_label(label) if label else ""
-
-            if species_name.lower() == "blank":
-                log.debug("Event %s: blank prediction", event_key)
-                species_name = BLANK_FOLDER
-            elif not is_confident_species(label, score, min_confidence):
-                log.debug("Event %s: score %.3f label '%s' -> Review",
-                          event_key, score, label)
-                species_name = "Review"
-
-        date_str = f"{event_key[:4]}-{event_key[4:6]}-{event_key[6:8]}"
-        time_str = f"{event_key[9:11]}-{event_key[11:13]}-{event_key[13:15]}"
-        holding = species_name in (BLANK_FOLDER, UNMATCHED_VIDEO_FOLDER)
-        target_dir = dest_root / species_name if subfolders or holding else dest_root
-
-        files_to_copy = (
-            [rep_map[event_key]] + [f for f in files if f.suffix.lower() in VIDEO_EXTS]
-            if sharpness and rep_map.get(event_key)
-            else files
-        )
-
-        for f in files_to_copy:
-            if dedupe_exact:
-                digest = compute_file_sha256(f)
-                if digest:
-                    if digest in seen_hashes:
-                        duplicates_skipped += 1
-                        log.debug("Skipping exact duplicate: %s", f.name)
-                        continue
-                    seen_hashes.add(digest)
-
-            ext = f.suffix.lower()
-            stem = f"{date_str}_{time_str}_{species_name}"
-            dst = target_dir / f"{stem}{ext}"
-            i2 = 2
-            in_output = False
-            while True:
-                if str(dst) not in reserved_destinations:
-                    if not dst.exists():
-                        break
-                    if is_already_copied(f, dst):
-                        in_output = True
-                        break
-                dst = target_dir / f"{stem}_{i2}{ext}"
-                i2 += 1
-            reserved_destinations.add(str(dst))
-            if in_output:
-                already_sorted += 1
-                log.debug("Already in output: %s  ->  %s/%s", f.name, species_name, dst.name)
-                continue
-
-            if dry_run:
-                log.debug("[DRY RUN] %s  %s  ->  %s/%s", verb, f.name, species_name, dst.name)
-            else:
-                target_dir.mkdir(parents=True, exist_ok=True)
-                action(str(f), str(dst))
-                log.debug("%s  %s  ->  %s/%s", verb, f.name, species_name, dst.name)
-
-            stats[species_name] += 1
-
-    if video_match_stats is not None:
-        video_match_stats.clear()
-        video_match_stats.update(local_video_match_stats)
-    if dedupe_stats is not None:
-        dedupe_stats.clear()
-        dedupe_stats.update({
-            "exact_duplicates_skipped": duplicates_skipped,
-            "already_sorted_skipped": already_sorted,
-        })
-
-    return dict(stats)
-
-
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
 
-def write_report(
-    dest_root: Path,
-    events: dict[str, list[Path]],
-    predictions: dict[str, dict],
-    rep_map: dict[str, Path],
-    stats: dict[str, int],
-    log: logging.Logger,
-    phase_timings: Optional[dict[str, float]] = None,
-    video_match_stats: Optional[dict[str, int]] = None,
-    grouping_source_stats: Optional[dict[str, int]] = None,
-    dedupe_stats: Optional[dict[str, int]] = None,
-):
-    video_only_events = (
-        video_match_stats.get("video_only_events", 0)
-        if video_match_stats
-        else max(len(events) - len(rep_map), 0)
-    )
-    exif_events = grouping_source_stats.get("exif_derived_events", 0) if grouping_source_stats else 0
-    mtime_events = grouping_source_stats.get("mtime_derived_events", 0) if grouping_source_stats else 0
-
+def write_report(result: "RunResult", details: list[dict], log: logging.Logger) -> Path:
+    """Write what happened to every file, with its path relative to the source folder."""
     report = {
         "generated": datetime.now().isoformat(),
-        "total_events": len(events),
-        "total_files_sorted": sum(stats.values()),
+        "version": __version__,
+        "total_files_sorted": result.total_files_sorted,
         "summary": {
-            "classified_image_events": len(rep_map),
-            "video_only_events": video_only_events,
-            "exif_derived_events": exif_events,
-            "mtime_derived_events": mtime_events,
-            "exact_duplicates_skipped": dedupe_stats.get("exact_duplicates_skipped", 0) if dedupe_stats else 0,
+            "files_scanned": result.total_files_scanned,
+            "photos": result.photos,
+            "videos": result.videos,
+            "files_with_a_bird_named": result.birds_named,
+            "moved_to_a_better_folder": result.relabeled,
+            "results_reused": result.results_reused,
+            "less_sharp_burst_photos_left_out": result.burst_photos_left_out,
+            "unreadable": result.unreadable,
         },
-        "timings_seconds": phase_timings or {},
-        "video_matching": video_match_stats or {
-            "video_only_events": video_only_events,
-            "video_matched_nearest": 0,
-            "video_matched_minute": 0,
-            "video_unmatched": 0,
+        "timings_seconds": result.phase_timings,
+        "event_key_sources": result.event_key_sources,
+        "duplicate_handling": {
+            "exact_duplicates_skipped": result.exact_duplicates_skipped,
+            "already_sorted_skipped": result.already_sorted_skipped,
         },
-        "event_key_sources": grouping_source_stats or {
-            "filename_events": len(events),
-            "exif_derived_events": 0,
-            "mtime_derived_events": 0,
-        },
-        "duplicate_handling": dedupe_stats or {"exact_duplicates_skipped": 0},
-        "species_counts": dict(sorted(stats.items(), key=lambda x: -x[1])),
-        "event_details": [],
+        "species_counts": result.species_counts,
+        "files": details,
     }
-    for event_key, files in sorted(events.items()):
-        rep = rep_map.get(event_key)
-        pred = predictions.get(str(rep), {}) if rep else {}
-        report["event_details"].append({
-            "event": event_key,
-            "representative_image": rep.name if rep else None,
-            "prediction": pred.get("prediction", ""),
-            "confidence": pred.get("prediction_score", 0.0),
-            "files": [f.name for f in files],
-        })
-    report_path = dest_root / "_sort_report.json"
-    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    result.output.mkdir(parents=True, exist_ok=True)
+    report_path = result.output / "_sort_report.json"
+    report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     log.info("Report saved to %s", report_path)
     return report_path
 
@@ -1398,6 +922,55 @@ def write_species_csv(
 # Core processing (called by both GUI and CLI)
 # ---------------------------------------------------------------------------
 
+def read_camera(path: Path) -> tuple[str, str, str]:
+    """Which camera took a photo: its folder plus the make and model. One folder can hold several."""
+    make = model = ""
+    try:
+        from PIL import Image
+        with Image.open(path) as img:
+            exif = img.getexif()
+            make, model = str(exif.get(271, "")).strip(), str(exif.get(272, "")).strip()
+    except Exception:
+        pass
+    return str(path.parent), make, model
+
+
+def keep_sharpest(files: list[Path], log: logging.Logger) -> tuple[list[Path], int]:
+    """From one second's files keep each camera's sharpest photo, plus every video."""
+    by_camera: dict[tuple, list[Path]] = defaultdict(list)
+    for f in files:
+        if f.suffix.lower() in IMAGE_EXTS:
+            by_camera[read_camera(f)].append(f)
+    best = {max(photos, key=score_sharpness) for photos in by_camera.values()}
+    kept = [f for f in files if f in best or f.suffix.lower() in VIDEO_EXTS]
+    for f in files:
+        if f not in kept:
+            log.debug("Left out, a sharper photo of the same moment was kept: %s", f)
+    return kept, len(files) - len(kept)
+
+
+def model_id() -> str:
+    """Saved results are only reused when they came from these exact models."""
+    from tc_birds import BIOCLIP_REVISION
+    from tc_identify import RAW_VERSION
+    return f"{MODEL_HF_REVISION[:12]}+{BIOCLIP_REVISION[:12]}+v{RAW_VERSION}"
+
+
+def make_combiner(rules, country: Optional[str], region: Optional[str]) -> Callable:
+    """SpeciesNet's own rules for turning detector and classifier output into one label."""
+    from speciesnet.geofence_utils import geofence_animal_classification, roll_up_labels_to_first_matching_level
+
+    def combine(classes, scores, dets):
+        label, score, _ = rules.prediction_combiner(
+            classifications={"classes": classes, "scores": scores}, detections=dets,
+            country=country, admin1_region=region, taxonomy_map=rules.taxonomy_map,
+            geofence_map=rules.geofence_map, enable_geofence=rules.enable_geofence,
+            geofence_fn=geofence_animal_classification, roll_up_fn=roll_up_labels_to_first_matching_level,
+        )
+        return str(getattr(label, "value", label)), float(score)
+    return combine
+
+
 def run_sort(
     source: Path,
     dest_root: Path,
@@ -1406,25 +979,21 @@ def run_sort(
     region: Optional[str],
     move: bool,
     dry_run: bool,
-    verbose: bool,
     log: logging.Logger,
     subfolders: bool = True,
     sharpness: bool = False,
-    classifier_backend: str = "speciesnet",
     dedupe_exact: bool = False,
-    video_match_mode: Literal["nearest", "minute"] = "nearest",
     use_exif_timestamps: bool = True,
     recursive: bool = True,
-    event_window_seconds: int = 0,
     device: str = "cpu",
+    name_birds: bool = True,
     report_csv: Optional[Path] = None,
-    checkpoint_path: Optional[Path] = None,
-    resume_from_checkpoint: bool = False,
+    results_path: Optional[Path] = None,
     progress_callback: Optional[Callable[[float], None]] = None,
     preview_callback: Optional[Callable[[dict], None]] = None,
     status_callback: Optional[Callable[[str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
-)-> RunResult:
+) -> RunResult:
     """Run the full sort pipeline. Raises Cancelled if cancel_event is set."""
     def check():
         if cancel_event and cancel_event.is_set():
@@ -1434,306 +1003,229 @@ def run_sort(
         if status_callback:
             status_callback(msg)
 
-    if progress_callback:
-        progress_callback(0.0)
+    def progress(value: float):
+        if progress_callback:
+            progress_callback(value)
 
+    progress(0.0)
     run_start = time.perf_counter()
-    phase_timings: dict[str, float] = {}
+    timings: dict[str, float] = {}
+    notices: list[str] = []
 
     log.info("Source : %s", source)
     log.info("Output : %s", dest_root)
     log.info("Mode   : %s", "MOVE" if move else "COPY")
-    log.info("Classifier backend: %s", classifier_backend)
-    log.info("Exact dedupe: %s", "enabled" if dedupe_exact else "disabled")
-    log.info("Video match mode: %s", video_match_mode)
-    if use_exif_timestamps:
-        log.info("EXIF fallback: enabled (for images without timestamp-style filenames)")
-    else:
-        log.warning(
-            "EXIF fallback: disabled (strict timestamp-style filenames only). "
-            "Non-matching files may be skipped."
-        )
+    if not use_exif_timestamps:
+        log.warning("EXIF fallback: disabled. Files without timestamp-style names are skipped.")
     if dry_run:
         log.info("*** DRY RUN -- no files will be touched ***")
-    if checkpoint_path:
-        log.info("Checkpoint file: %s", checkpoint_path)
-        if resume_from_checkpoint:
-            log.info("Resume mode: enabled")
 
-    # 1. Group files by event
+    # 1. Find the files
     check()
     status("Scanning files…")
-    group_start = time.perf_counter()
-    event_source_map: dict[str, set[str]] = {}
-    events = group_events(
-        source,
-        recursive=recursive,
-        use_exif_timestamps=use_exif_timestamps,
-        event_source_map=event_source_map,
-        log=log,
-    )
-    events, merged_sources = merge_events_within_window(
-        events,
-        event_source_map=event_source_map,
-        event_window_seconds=event_window_seconds,
-    )
-    if merged_sources is not None:
-        event_source_map = merged_sources
-
-    completed_before: set[str] = set()
-    if checkpoint_path and resume_from_checkpoint:
-        completed_before = load_checkpoint(checkpoint_path)
-        if completed_before:
-            events = {k: v for k, v in events.items() if k not in completed_before}
-            event_source_map = {k: v for k, v in event_source_map.items() if k in events}
-            log.info("Resume filter: skipped %d previously completed events", len(completed_before))
-
-    phase_timings["group_events"] = time.perf_counter() - group_start
+    source_map: dict[str, set[str]] = {}
+    events = group_events(source, recursive=recursive, use_exif_timestamps=use_exif_timestamps,
+                          event_source_map=source_map, log=log)
     total_files = sum(len(v) for v in events.values())
     if not events:
         log.warning("No matching files found in %s", source)
-        return RunResult(
-            source=source,
-            output=dest_root,
-            dry_run=dry_run,
-            total_files_scanned=0,
-            total_events=0,
-            classified_image_events=0,
-            video_only_events=0,
-            total_files_sorted=0,
-            species_counts={},
-            review_files=0,
-            phase_timings=phase_timings,
-            video_matching={
-                "video_only_events": 0,
-                "video_matched_nearest": 0,
-                "video_matched_minute": 0,
-                "video_unmatched": 0,
-            },
-            event_key_sources={
-                "filename_events": 0,
-                "exif_derived_events": 0,
-                "mtime_derived_events": 0,
-            },
-            checkpoint_path=checkpoint_path,
-        )
-
-    filename_events = sum(
-        1 for srcs in event_source_map.values() if EVENT_KEY_SOURCE_FILENAME in srcs
-    )
-    exif_derived_events = sum(
-        1
-        for srcs in event_source_map.values()
-        if EVENT_KEY_SOURCE_FILENAME not in srcs and EVENT_KEY_SOURCE_EXIF in srcs
-    )
-    mtime_derived_events = sum(
-        1
-        for srcs in event_source_map.values()
-        if EVENT_KEY_SOURCE_FILENAME not in srcs and EVENT_KEY_SOURCE_EXIF not in srcs and EVENT_KEY_SOURCE_MTIME in srcs
-    )
-    grouping_source_stats = {
-        "filename_events": filename_events,
-        "exif_derived_events": exif_derived_events,
-        "mtime_derived_events": mtime_derived_events,
-    }
-
-    log.info("Found %d events encompassing %d files", len(events), total_files)
-    if event_window_seconds > 0:
-        log.info("Event merge window: %d second(s)", event_window_seconds)
-    if exif_derived_events or mtime_derived_events:
-        log.info(
-            "Event key sources: filename=%d, exif-derived=%d, mtime-derived=%d",
-            filename_events,
-            exif_derived_events,
-            mtime_derived_events,
-        )
-    if progress_callback:
-        progress_callback(0.05)
-
-    # 2. Pick representative images
-    check()
-    rep_map: dict[str, Path] = {}
-    images_to_classify: list[Path] = []
-    for event_key, files in events.items():
-        rep = pick_representative(files, use_sharpness=sharpness)
-        if rep:
-            rep_map[event_key] = rep
-            images_to_classify.append(rep)
-
-    video_only = len(events) - len(rep_map)
-    log.info("Will classify %d representative images (%d video-only events)",
-             len(images_to_classify), video_only)
-
     if sharpness and not is_cv2_available():
-        log.warning("--sharpest enabled but OpenCV (cv2) is not available; "
-                    "falling back to default representative selection.")
+        log.warning("Pick sharpest frame needs OpenCV, which is not available; keeping every photo.")
+        sharpness = False
 
-    if progress_callback:
-        progress_callback(0.10)
+    files: list[tuple[str, Path, str]] = []  # (event key, path, content key)
+    left_out = unreadable = 0
+    for event_key, group in sorted(events.items()):
+        check()
+        if sharpness:
+            group, dropped = keep_sharpest(group, log)
+            left_out += dropped
+        for path in group:
+            try:
+                files.append((event_key, path, tc_store.content_key(path)))
+            except OSError as e:
+                unreadable += 1
+                log.warning("Skipping unreadable file (%s): %s", e, path)
+    photos = sum(1 for _, p, _ in files if p.suffix.lower() in IMAGE_EXTS)
+    log.info("Found %d photos and %d videos", photos, len(files) - photos)
+    timings["scan"] = time.perf_counter() - run_start
+    progress(0.05)
 
-    # 3. Load model & run inference (cannot be interrupted mid-inference)
-    predictions: dict[str, dict] = {}
-    if images_to_classify:
-        status("Loading model…")
-        load_start = time.perf_counter()
-        use_gpu = resolve_use_gpu(device, log)
-        model = load_classifier_backend(classifier_backend, log, use_gpu=use_gpu)
-        phase_timings["load_model"] = time.perf_counter() - load_start
-        if progress_callback:
-            progress_callback(0.20)
+    # 2. Identify whatever has no saved result
+    store = tc_store.Store(results_path or tc_store.default_path(), model_id(), log)
+    try:
+        raws, combine, matcher, reused = _identify(
+            files, store, country, region, name_birds, device, confidence, log, timings, notices,
+            check, status, progress, preview_callback)
 
-        status(f"Running inference on {len(images_to_classify)} images…")
-        inference_start = time.perf_counter()
-        _outer_progress = progress_callback
+        # 3. Decide names and destinations, then copy or move
+        check()
+        status("Previewing (dry run)…" if dry_run else "Copying files…")
+        sort_start = time.perf_counter()
+        from tc_birds import common_names
+        jobs = []
+        for event_key, path, key in files:
+            animals, outcome = tc_labels.interpret(
+                raws[key], combine, confidence=confidence, country=country, region=region,
+                match_bird=matcher.match if matcher else None, bird_names=common_names())
+            jobs.append(tc_plan.Job(path, event_key, tc_labels.names_in(animals), outcome))
+        plan = tc_plan.make_plan(jobs, dest_root, source, store, same_content=is_already_copied, move=move,
+                                 subfolders=subfolders, full_hash=compute_file_sha256 if dedupe_exact else None)
 
-        def _inference_progress(frac: float):
-            if _outer_progress:
-                _outer_progress(0.20 + 0.65 * frac)
+        def step(i):
+            check()
+            progress(0.90 + 0.10 * i / max(len(plan), 1))
 
-        predictions = classify_with_backend(
-            classifier_backend,
-            model,
-            images_to_classify,
-            country,
-            region,
-            log,
-            cancel_event=cancel_event,
-            progress_callback=_inference_progress,
-            min_confidence=confidence,
-            preview_callback=preview_callback,
-        )
-        phase_timings["inference"] = time.perf_counter() - inference_start
-        if progress_callback:
-            progress_callback(0.85)
-    else:
-        log.warning("No photos to identify; videos go to %s/", UNMATCHED_VIDEO_FOLDER)
+        tc_plan.execute(plan, dest_root, store, log, dry_run=dry_run, step=step)
+    finally:
+        store.close()
+    timings["sort_files"] = time.perf_counter() - sort_start
+    timings["total_pipeline"] = time.perf_counter() - run_start
 
-    check()  # honour cancel after inference completes
-
-    species_seen: dict[str, int] = defaultdict(int)
-    for pred in predictions.values():
-        lbl = pred.get("prediction", "unknown")
-        species_seen[sanitize_label(lbl)] += 1
-    log.info("Species detected: %s",
-             ", ".join(f"{k} ({v})" for k, v in
-                       sorted(species_seen.items(), key=lambda x: -x[1])))
-
-    # 4. Sort files
-    status("Copying files…" if not dry_run else "Previewing (dry run)…")
-    sort_start = time.perf_counter()
-    video_match_stats: dict[str, int] = {}
-    dedupe_stats: dict[str, int] = {}
-    stats = sort_files(
-        events, predictions, rep_map,
-        dest_root, confidence, move, dry_run, log,
-        subfolders=subfolders,
-        sharpness=sharpness,
-        dedupe_exact=dedupe_exact,
-        video_match_mode=video_match_mode,
-        progress_callback=progress_callback,
-        cancel_event=cancel_event,
-        video_match_stats=video_match_stats,
-        dedupe_stats=dedupe_stats,
-    )
-    phase_timings["sort_files"] = time.perf_counter() - sort_start
-    phase_timings["total_pipeline"] = time.perf_counter() - run_start
-    log.info(
-        "Video matching: video-only=%d, matched-nearest=%d, matched-minute=%d, unmatched=%d",
-        video_match_stats.get("video_only_events", 0),
-        video_match_stats.get("video_matched_nearest", 0),
-        video_match_stats.get("video_matched_minute", 0),
-        video_match_stats.get("video_unmatched", 0),
+    failed = sum(1 for a in plan if a.error)
+    changed = [a for a in plan if a.kind in (tc_plan.COPY, tc_plan.MOVE, tc_plan.RELABEL) and not a.error]
+    stats = Counter(a.folder for a in changed)
+    kinds = Counter(a.kind for a in plan if not a.error)
+    sources = Counter(
+        "filename_events" if EVENT_KEY_SOURCE_FILENAME in s
+        else "exif_derived_events" if EVENT_KEY_SOURCE_EXIF in s else "mtime_derived_events"
+        for s in source_map.values())
+    result = RunResult(
+        source=source, output=dest_root, dry_run=dry_run, total_files_scanned=total_files,
+        photos=photos, videos=len(files) - photos, total_files_sorted=len(changed),
+        species_counts=dict(sorted(stats.items(), key=lambda x: (-x[1], x[0]))),
+        review_files=stats.get(tc_labels.REVIEW, 0), phase_timings=timings,
+        event_key_sources={k: sources.get(k, 0)
+                           for k in ("filename_events", "exif_derived_events", "mtime_derived_events")},
+        exact_duplicates_skipped=kinds[tc_plan.DUPLICATE], already_sorted_skipped=kinds[tc_plan.SKIP],
+        relabeled=kinds[tc_plan.RELABEL],
+        birds_named=sum(1 for j in jobs if any(a.cls == "aves" and a.level == tc_labels.SPECIES for a in j.animals)),
+        results_reused=reused, burst_photos_left_out=left_out, unreadable=unreadable + failed, notices=notices,
     )
 
-    report_path: Optional[Path] = None
-    csv_report_path: Optional[Path] = None
-
-    # 5. Write report
-    if not dry_run:
-        report_path = write_report(
-            dest_root,
-            events,
-            predictions,
-            rep_map,
-            stats,
-            log,
-            phase_timings=phase_timings,
-            video_match_stats=video_match_stats,
-            grouping_source_stats=grouping_source_stats,
-            dedupe_stats=dedupe_stats,
-        )
+    # 4. Reports
+    if not dry_run and files:
+        details = [{
+            "file": a.src.relative_to(source).as_posix(),
+            "animals": [{"name": x.name, "confidence": round(x.score, 3)} for x in j.animals],
+            "result": j.status, "action": a.kind if not a.error else "failed",
+            "output": a.dst.relative_to(dest_root).as_posix() if a.dst else None,
+        } for a, j in zip(plan, jobs)]
+        result.report_path = write_report(result, details, log)
         if report_csv is not None:
-            csv_report_path = write_species_csv(
-                dest_root=dest_root,
-                stats=stats,
-                log=log,
-                csv_path=report_csv,
-            )
-        if checkpoint_path:
-            completed_now = set(events.keys())
-            save_checkpoint(checkpoint_path, completed_before.union(completed_now))
-            log.info("Checkpoint updated with %d completed events", len(completed_before.union(completed_now)))
-    elif checkpoint_path:
-        log.info("Checkpoint not updated during dry run")
+            result.csv_report_path = write_species_csv(dest_root, dict(stats), log, csv_path=report_csv)
 
-    # Summary
-    total_sorted = sum(stats.values())
     log.info("")
     log.info("=== SORTING COMPLETE ===")
-    log.info("%-36s  %5s", "Species / Category", "Files")
-    log.info("%-36s  %5s", "-" * 36, "-----")
-    for species, count in sorted(stats.items(), key=lambda x: -x[1]):
+    for species, count in result.species_counts.items():
         log.info("%-36s  %5d", species, count)
-    log.info("%-36s  %5d", "TOTAL", total_sorted)
-    log.info("")
-    log.info(
-        "RUN SUMMARY | files=%d events=%d reps=%d video_only=%d sorted=%d review=%d exif_events=%d mtime_events=%d unmatched_video_only=%d",
-        total_files,
-        len(events),
-        len(rep_map),
-        max(len(events) - len(rep_map), 0),
-        total_sorted,
-        stats.get("Review", 0),
-        grouping_source_stats.get("exif_derived_events", 0),
-        grouping_source_stats.get("mtime_derived_events", 0),
-        video_match_stats.get("video_unmatched", 0),
-    )
-    log.info("Duplicates skipped (exact hash): %d", dedupe_stats.get("exact_duplicates_skipped", 0))
-    log.info("Already in output, not copied again: %d", dedupe_stats.get("already_sorted_skipped", 0))
-    log.info(
-        "TIMINGS (s) | group=%.2f load=%.2f inference=%.2f sort=%.2f total=%.2f",
-        phase_timings.get("group_events", 0.0),
-        phase_timings.get("load_model", 0.0),
-        phase_timings.get("inference", 0.0),
-        phase_timings.get("sort_files", 0.0),
-        phase_timings.get("total_pipeline", 0.0),
-    )
-    log.info("Output: %s", dest_root)
+    log.info("%-36s  %5d", "TOTAL", result.total_files_sorted)
+    for note in format_run_summary(result)["notes"]:
+        log.info("%s", note)
+    log.info("TIMINGS (s) | %s", " ".join(f"{k}={v:.1f}" for k, v in timings.items()))
+    n = result.total_files_sorted
+    status(f"Complete — {n} file{'s' if n != 1 else ''} sorted")
+    progress(1.0)
+    return result
 
-    status(f"Complete — {total_sorted} file{'s' if total_sorted != 1 else ''} sorted")
-    if progress_callback:
-        progress_callback(1.0)
 
-    return RunResult(
-        source=source,
-        output=dest_root,
-        dry_run=dry_run,
-        total_files_scanned=total_files,
-        total_events=len(events),
-        classified_image_events=len(rep_map),
-        video_only_events=max(len(events) - len(rep_map), 0),
-        total_files_sorted=total_sorted,
-        species_counts=dict(sorted(stats.items(), key=lambda x: -x[1])),
-        review_files=stats.get("Review", 0),
-        phase_timings=phase_timings,
-        video_matching=video_match_stats,
-        event_key_sources=grouping_source_stats,
-        exact_duplicates_skipped=dedupe_stats.get("exact_duplicates_skipped", 0),
-        already_sorted_skipped=dedupe_stats.get("already_sorted_skipped", 0),
-        report_path=report_path,
-        csv_report_path=csv_report_path,
-        checkpoint_path=checkpoint_path,
-    )
+def _identify(files, store, country, region, name_birds, device, confidence, log, timings, notices,
+              check, status, progress, preview_callback):
+    """Raw results for every file, by content key, loading models only for what is missing.
+
+    Returns (raws, combine, matcher, number of files whose saved result was reused).
+    """
+    from tc_birds import BirdMatcher, common_names, region_key
+    from tc_identify import readable
+    place = region_key(country, region) if name_birds else None
+    if name_birds and place is None and files:
+        log.info("Birds are not named: choose a country (and state) so the app knows which birds are possible.")
+    matcher = BirdMatcher(place) if place else None
+
+    raws: dict[str, dict] = {}
+    todo: dict[str, Path] = {}
+    reused = 0
+    for _, path, key in files:
+        if key in raws or key in todo:
+            continue
+        raw = store.get(key)
+        # A file that failed is tried again only if it can be read now, so a broken
+        # video does not make every later run load the models.
+        if raw is None or (raw["error"] and readable(path, path.suffix.lower() in VIDEO_EXTS)):
+            todo[key] = path
+        else:
+            raws[key] = raw
+    reused = sum(1 for _, _, key in files if key in raws)
+    paths = {key: path for _, path, key in files}
+    unnamed = [k for k, raw in raws.items() if tc_labels.missing_features(raw)] if matcher else []
+
+    if not files:
+        return raws, None, matcher, 0
+    load_start = time.perf_counter()
+    encoder = model = None
+    use_gpu = False
+    if todo or unnamed:
+        status("Loading models (the first run downloads them)…")
+        use_gpu = resolve_use_gpu(device, log)
+    if matcher and (todo or unnamed):
+        try:
+            encoder = load_bird_encoder(log, use_gpu)
+        except Exception as e:
+            log.warning("The bird model could not be loaded (%s).", e)
+            notices.append("birds not named this time: the bird model could not be loaded. Sort again to name them.")
+    check()
+    model = load_model(log, use_gpu=use_gpu) if todo else None
+    combine = make_combiner(model.ensemble if model else load_rules(log), country, region)
+    timings["load_model"] = time.perf_counter() - load_start
+    progress(0.10)
+
+    def names_for(raw, least):
+        return tc_labels.interpret(raw, combine, confidence=least, country=country, region=region,
+                                   match_bird=matcher.match if matcher else None, bird_names=common_names())
+
+    if not todo and not (unnamed and encoder):
+        return raws, combine, matcher, reused
+
+    from tc_identify import Identifier
+    start = time.perf_counter()
+    who = Identifier(model.detector if model else None, model.classifier if model else None, encoder, log,
+                     has_animal=lambda raw: names_for(raw, 0.40)[1] == "ok")
+    photos = {p: k for k, p in todo.items() if p.suffix.lower() in IMAGE_EXTS}
+    videos = {p: k for k, p in todo.items() if p.suffix.lower() in VIDEO_EXTS}
+    # A video costs about four photos; weigh it that way so the bar moves evenly.
+    total = len(unnamed) + len(photos) + 4 * len(videos)
+    done = 0
+
+    def advance(weight, text):
+        nonlocal done
+        done += weight
+        status(text)
+        progress(0.10 + 0.80 * done / total)
+        check()
+
+    try:
+        for n, key in enumerate(unnamed, 1):
+            if encoder and who.finish(paths[key], raws[key], paths[key].suffix.lower() in VIDEO_EXTS):
+                store.put(key, raws[key])
+            advance(1, f"Naming birds: {n} of {len(unnamed)}")
+        for kind, batch, weight in (("photos", photos, 1), ("videos", videos, 4)):
+            for n, (path, raw) in enumerate(getattr(who, kind)(list(batch)), 1):
+                key = batch[path]
+                raws[key] = raw
+                store.put(key, raw)
+                if n % 8 == 0:
+                    store.flush()
+                if preview_callback and kind == "photos" and (n % 8 == 1 or n == len(batch)):
+                    animals = [a for a in names_for(raw, confidence)[0] if a.level < tc_labels.HUMAN]
+                    if animals:
+                        top = max(animals, key=lambda a: a.score)
+                        preview_callback({"filepath": str(path), "species": top.name, "prediction_score": top.score})
+                advance(weight, f"Identifying {kind}: {n} of {len(batch)}")
+    finally:
+        store.flush()
+        who.close()
+    timings["inference"] = time.perf_counter() - start
+    return raws, combine, matcher, reused
 
 
 # ---------------------------------------------------------------------------
@@ -2060,7 +1552,14 @@ class TrailCamGUI:
         tip(ctk.CTkCheckBox(
             chk_row2, text="Write CSV report", variable=self.csv_var,
             fg_color=GREEN, hover_color=GREEN_H, checkmark_color="white",
-        ), "Also write a spreadsheet-friendly _sort_report.csv of species counts to the output folder.").pack(side="left")
+        ), "Also write a spreadsheet-friendly _sort_report.csv of species counts to the output folder.").pack(side="left", padx=(0, 22))
+
+        self.birds_var = ctk.BooleanVar(value=self._settings["name_birds"])
+        tip(ctk.CTkCheckBox(
+            chk_row2, text="Name bird species", variable=self.birds_var,
+            fg_color=GREEN, hover_color=GREEN_H, checkmark_color="white",
+        ), "Use a second model to name birds. Needs a country (and state in the USA). "
+           "The first run downloads about 1.7 GB. Birds it isn't sure about stay in Bird.").pack(side="left")
 
         device_row = ctk.CTkFrame(opts, fg_color="transparent")
         device_row.pack(fill="x", padx=16, pady=(0, 8))
@@ -2433,7 +1932,7 @@ class TrailCamGUI:
                 elif kind == "status":
                     self.status_label.configure(text=value)
                     # Switch to animated bar during model load and inference
-                    busy = any(k in value for k in ("Loading model", "Running inference"))
+                    busy = "Loading models" in value
                     self._busy = busy
                     if busy:
                         self.pct_label.configure(text="")
@@ -2472,17 +1971,17 @@ class TrailCamGUI:
         self._cancel_event.set()
         self.cancel_btn.configure(state="disabled", text="Cancelling…")
         if self._busy:
-            # Model load / inference run as a single atomic call and cannot be
+            # Model loading runs as a single atomic call and cannot be
             # interrupted partway; cancel takes effect the moment it returns.
             # Recolour the bar + status amber so the pending cancel is obvious
             # even though the bar keeps animating (work IS still happening).
             self.progress.configure(progress_color=WARN_AMBER)
             self.status_label.configure(
-                text="⚠ Cancelling — finishing current inference batch first…",
+                text="⚠ Cancelling — finishing loading first…",
                 text_color=WARN_AMBER,
             )
             self._append_log(
-                "Cancelling — the current inference batch can't be stopped midway; "
+                "Cancelling — loading the models can't be stopped midway; "
                 "it will stop as soon as that finishes (the bar keeps moving until then)."
             )
         else:
@@ -2560,11 +2059,10 @@ class TrailCamGUI:
                 except Exception:
                     ts = None
             when = ts.strftime("%Y-%m-%d %H:%M:%S") if ts else "—"
-            label = candidate.get("prediction", "") or ""
             self._q.put(("preview", {
                 "image": im,
                 "size": (im.width, im.height),
-                "species": sanitize_label(label) if label else "Unknown",
+                "species": candidate.get("species") or "Unknown",
                 "score": float(candidate.get("prediction_score", 0.0) or 0.0),
                 "filename": path.name,
                 "when": when,
@@ -2653,6 +2151,7 @@ class TrailCamGUI:
             "exif_fallback": self.exif_var.get(),
             "dedupe_exact": self.dedupe_var.get(),
             "write_csv": self.csv_var.get(),
+            "name_birds": self.birds_var.get(),
             "device": self._device_value(),
         }
 
@@ -2731,27 +2230,30 @@ class TrailCamGUI:
         country = self.country_var.get().strip() or None
         region = self.region_var.get().strip() or None
 
+        # Read every setting here: Tk variables are not safe to read from the worker thread.
+        settings = dict(
+            source=source.resolve(),
+            dest_root=dest_root,
+            confidence=self.conf_var.get(),
+            country=country,
+            region=region,
+            move=self.move_var.get(),
+            dry_run=self.dry_var.get(),
+            subfolders=self.subfolders_var.get(),
+            sharpness=self.sharpness_var.get(),
+            dedupe_exact=self.dedupe_var.get(),
+            recursive=self.recursive_var.get(),
+            use_exif_timestamps=self.exif_var.get(),
+            device=self._device_value(),
+            name_birds=self.birds_var.get(),
+            report_csv=(dest_root / "_sort_report.csv") if self.csv_var.get() else None,
+        )
+
         def worker():
             try:
                 result = run_sort(
-                    source=source.resolve(),
-                    dest_root=dest_root,
-                    confidence=self.conf_var.get(),
-                    country=country,
-                    region=region,
-                    move=self.move_var.get(),
-                    dry_run=self.dry_var.get(),
-                    verbose=False,
+                    **settings,
                     log=log,
-                    subfolders=self.subfolders_var.get(),
-                    sharpness=self.sharpness_var.get(),
-                    classifier_backend="speciesnet",
-                    dedupe_exact=self.dedupe_var.get(),
-                    recursive=self.recursive_var.get(),
-                    use_exif_timestamps=self.exif_var.get(),
-                    event_window_seconds=0,
-                    device=self._device_value(),
-                    report_csv=(dest_root / "_sort_report.csv") if self.csv_var.get() else None,
                     progress_callback=lambda v: self._q.put(("progress", v)),
                     preview_callback=self._on_preview_candidate,
                     status_callback=lambda s: self._q.put(("status", s)),
@@ -2824,8 +2326,10 @@ def main():
                              "Videos are always included. Default: off.")
     parser.add_argument("--dry-run", action="store_true",
                         help="Preview without touching files.")
-    parser.add_argument("--video-match-mode", choices=VIDEO_MATCH_MODES, default="nearest",
-                        help="Video-only matching strategy: nearest (default) or minute (legacy behavior).")
+    parser.add_argument("--video-match-mode", choices=VIDEO_MATCH_MODES, default=None,
+                        help="Retired in 1.5 and ignored: videos are now identified from their own frames.")
+    parser.add_argument("--no-bird-names", action="store_true",
+                        help="Do not name bird species; file every bird as Bird.")
     parser.add_argument("--classifier-backend", choices=CLASSIFIER_BACKENDS, default="speciesnet",
                         help="Classifier backend implementation (default: speciesnet).")
     parser.add_argument("--use-exif-timestamps", action="store_true", dest="use_exif_timestamps",
@@ -2837,14 +2341,14 @@ def main():
     parser.add_argument("--dedupe-exact", action="store_true",
                         help="Skip exact duplicate files based on content hash.")
     parser.add_argument("--event-window-seconds", type=int, default=0,
-                        help="Merge adjacent timestamp events within this gap in seconds (default: 0, disabled).")
+                        help="Retired in 1.5 and ignored: every file is identified by itself.")
     parser.add_argument("--device", choices=DEVICE_CHOICES, default="auto",
                         help="Processing device: auto (GPU if usable, else CPU; default), "
                              "cpu, or gpu (NVIDIA/CUDA).")
     parser.add_argument("--checkpoint-file", default=None,
-                        help="Optional checkpoint JSON path for completed event keys.")
+                        help="Retired in 1.5 and ignored: results are saved automatically.")
     parser.add_argument("--resume-from-checkpoint", action="store_true",
-                        help="Skip events already listed in --checkpoint-file.")
+                        help="Retired in 1.5 and ignored: results are saved automatically.")
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument("--version", action="version",
                         version=f"%(prog)s {__version__}")
@@ -2889,6 +2393,13 @@ def main():
             args.country,
         )
 
+    for option, given in (("--video-match-mode", args.video_match_mode),
+                          ("--event-window-seconds", args.event_window_seconds),
+                          ("--checkpoint-file", args.checkpoint_file),
+                          ("--resume-from-checkpoint", args.resume_from_checkpoint)):
+        if given:
+            log.warning("%s no longer does anything (retired in 1.5) and was ignored.", option)
+
     source = Path(args.source).resolve()
     if not source.is_dir():
         log.error("Source folder not found: %s", source)
@@ -2910,20 +2421,15 @@ def main():
         region=args.region,
         move=args.move,
         dry_run=args.dry_run,
-        verbose=args.verbose,
         log=log,
         subfolders=not args.no_subfolders,
         sharpness=args.sharpest,
-        classifier_backend=args.classifier_backend,
         dedupe_exact=args.dedupe_exact,
-        video_match_mode=args.video_match_mode,
         use_exif_timestamps=args.use_exif_timestamps,
         recursive=not args.no_recursive,
         device=args.device,
-        event_window_seconds=args.event_window_seconds,
+        name_birds=not args.no_bird_names,
         report_csv=Path(args.report_csv).resolve() if args.report_csv else None,
-        checkpoint_path=Path(args.checkpoint_file).resolve() if args.checkpoint_file else None,
-        resume_from_checkpoint=args.resume_from_checkpoint,
     )
 
 
