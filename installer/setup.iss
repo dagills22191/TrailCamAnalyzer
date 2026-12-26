@@ -36,6 +36,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
 
+[InstallDelete]
+; Clear the previous version's bundled libraries first. Installing the CPU build over the
+; GPU build otherwise leaves old CUDA DLLs behind and torch fails with WinError 127.
+; Only program files live here; settings and models are in the user profile.
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
