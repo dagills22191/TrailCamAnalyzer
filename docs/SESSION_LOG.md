@@ -2,7 +2,7 @@
 
 Newest first. Each entry cites its commits; `git log` is the full backstop.
 
-## 2026-12-26 — Review and 1.4.3 (not released yet)
+## 2026-12-26 — Review and 1.4.3 (released)
 
 - Top-down review: `docs/REVIEW_2026-12-26.md` (`8f959ef`).
 - **Nothing left out:** blanks go to `Blank/`, unmatched videos to `Unmatched Videos/`, and the results card says so. Video-only folders are sorted without loading the model.
@@ -11,6 +11,8 @@ Newest first. Each entry cites its commits; `git log` is the full backstop.
 - **CPU over GPU upgrade broke (WinError 127 on `torch_cuda.dll`):** the installer never removed old files, so 277 GPU-version leftovers (3.84 GB) stayed. Setup now clears `_internal` first. Reinstall test: 0 leftovers, and a full real sort completed (1,228 files accounted for, 1,134 not copied again, 685 s on CPU). 9 files got a different label than the earlier GPU run and so were copied to a second folder.
 - Errno 22 fix confirmed in the real app: launched from the installer, RedirectionGuard is off.
 - Pinned `speciesnet==5.0.4`, because 5.0.6 documents a different output format.
+- **GPU build** made on TIMHOME11 in its own environment (torch 2.11.0+cu128). Full real sort: 121 s, 1,228 files accounted for, 1 newly copied, same labels as the earlier GPU run.
+- **Released v1.4.3** with both installers (tag at `8fbdbba`).
 
 ## 2026-12-26 — Errno 22 fix applied to the installer
 
