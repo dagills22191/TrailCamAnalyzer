@@ -116,7 +116,7 @@ def test_order_rare_first_then_surer_then_wildlife_before_people():
     jay, finch = A("Blue Jay"), A("House Finch", score=0.99)
     assert t.order_names([finch, jay], {"House Finch": 50, "Blue Jay": 2}) == ["Blue Jay", "House Finch"]
     assert t.order_names([jay, finch], {"House Finch": 2, "Blue Jay": 2}) == ["House Finch", "Blue Jay"]
-    crowd = [A("Vehicle", t.VEHICLE), A("Human", t.HUMAN), A("Domestic Dog", t.DOMESTIC), A("Bird", t.GROUP), jay]
+    crowd = [A("Vehicle", t.VEHICLE), A("Human", t.HUMAN, 0.7), A("Domestic Dog", t.DOMESTIC), A("Bird", t.GROUP), jay]
     assert t.order_names(crowd, {"Blue Jay": 99}) == ["Blue Jay", "Bird", "Domestic Dog", "Human", "Vehicle"]
 
 
@@ -128,3 +128,76 @@ def test_order_is_kept_once_filed():
 
 def test_filename_lists_three_at_most():
     assert t.file_label(["A", "B", "C", "D"]) == "A + B + C"
+
+
+TURKEY = "u;aves;galliformes;phasianidae;meleagris;gallopavo;wild turkey"
+
+
+def test_a_sure_turkey_beats_the_bird_model():
+    owl = lambda f: ("Barred Owl", 0.95)
+    assert run(crop((TURKEY, 0.60), feat="x"), match=owl)[0] == {"Wild Turkey": 0.60}
+    assert run(crop((TURKEY, 0.59), feat="x"), match=owl)[0] == {"Barred Owl": 0.95}
+    assert run(crop((TURKEY, 0.65), feat="x"), match=owl, confidence=0.7)[0] == {}
+
+
+def test_no_turkeys_where_they_do_not_live():
+    raw = {"error": None, "frames": [{"crops": [crop((TURKEY, 0.9), feat="x")]}]}
+    animals, _ = t.interpret(raw, lambda c, s, d: (AVES, s[0]), confidence=0.4, country="GBR", region=None,
+                             match_bird=lambda f: ("Common Pheasant", 0.9), bird_names=BIRDS)
+    assert [a.name for a in animals] == ["Common Pheasant"]
+
+
+def test_a_doubtful_second_bird_beside_a_turkey_is_dropped():
+    for score, names in ((0.89, {"Wild Turkey"}), (0.90, {"Wild Turkey", "Barred Owl"})):
+        got = run(crop((TURKEY, 0.9), feat="x"), crop((AVES, 0.9), feat="y"), crop((GRAY, 0.9)),
+                  match=lambda f: ("Barred Owl", score))[0]
+        assert set(got) == names | {"Eastern Gray Squirrel"}
+
+
+VEHICLE = "u;;;;;;vehicle"
+
+
+def scene(*crops):
+    """Status when SpeciesNet goes by the detector: a box nobody named, in a scene called blank."""
+    raw = {"error": None, "frames": [{"crops": list(crops)}]}
+    return t.interpret(raw, lambda c, s, d: ("u;;;;;;" + d[0]["label"], 0.1), confidence=0.4,
+                       country="USA", region="VA")[1]
+
+
+@pytest.mark.parametrize("det,conf,blank,status", [
+    ("vehicle", 0.3, 0.50, "blank"), ("vehicle", 0.9, 0.50, "blank"), ("vehicle", 0.3, 0.49, "review"),
+    ("human", 0.49, 0.90, "blank"), ("human", 0.49, 0.89, "review"), ("human", 0.50, 0.99, "review"),
+    ("animal", 0.3, 0.99, "review"),
+])
+def test_empty_scenes(det, conf, blank, status):
+    assert scene(crop((BLANK, blank), det=det, conf=conf)) == status
+
+
+def test_the_box_after_an_empty_one_is_the_main_box():
+    empty, faint = crop((BLANK, 0.9), det="vehicle"), crop((GRAY, 0.2), conf=0.3)
+    assert scene(empty, faint) == "review"
+    assert scene(empty, empty) == "blank"
+
+
+def test_with_a_person_the_dog_or_the_person_is_filed_first():
+    person, dog = A("Human", t.HUMAN, 0.80), A("Domestic Dog", t.DOMESTIC, 0.5)
+    boar, cow = A("Wild Boar", score=0.95), A("Domestic Cattle", t.DOMESTIC, 0.95)
+    group, truck = A("Mammal", t.GROUP), A("Vehicle", t.VEHICLE)
+    assert t.order_names([boar, truck, group, person, dog], {}) == \
+        ["Domestic Dog", "Human", "Wild Boar", "Mammal", "Vehicle"]
+    assert t.order_names([cow, person], {}) == ["Human", "Domestic Cattle"]
+    assert t.order_names([boar, A("Human", t.HUMAN, 0.79)], {}) == ["Wild Boar", "Human"]
+
+
+def test_a_sure_bird_keeps_its_folder_beside_a_person():
+    person = A("Human", t.HUMAN)
+    assert t.order_names([person, A("Blue Jay", score=0.90, cls="aves")], {}) == ["Blue Jay", "Human"]
+    assert t.order_names([person, A("Blue Jay", score=0.89, cls="aves")], {}) == ["Human", "Blue Jay"]
+
+
+def test_a_reading_says_where_each_animal_is():
+    c = crop((GRAY, 0.9))
+    c["dets"][0]["bbox"] = [0.1, 0.2, 0.3, 0.4]
+    raw = {"error": None, "frames": [{"crops": []}, {"crops": [c]}]}
+    r = t.read(raw, lambda c, s, d: (c[0], s[0]), confidence=0.4, country="USA", region="VA")
+    assert r.boxes == {"Eastern Gray Squirrel": (1, [0.1, 0.2, 0.3, 0.4])} and r.best == (1, [0.1, 0.2, 0.3, 0.4])

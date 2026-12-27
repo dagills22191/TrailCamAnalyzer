@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 SPECIES, GROUP, DOMESTIC, HUMAN, VEHICLE = range(5)  # filing order, most interesting first
 BIRD, SQUIRREL, MAMMAL, OTHER = "Bird", "Squirrel", "Mammal", "Other Animal"
 REVIEW, BLANK, UNMATCHED = "Review", "Blank", "Unmatched Videos"
 BIRD_NAME_MIN = 0.70  # BioCLIP 2 must be at least this sure to name a bird
+TURKEY = "Wild Turkey"
+TURKEY_MIN = 0.60     # SpeciesNet this sure of a turkey beats the bird model
+SURE_BIRD = 0.90      # a bird this sure is filed as itself beside a turkey or a person
+SURE_PERSON = 0.80    # from here the photo is about the person and their dog
+SOLID_BOX = 0.50      # a detector box this sure is worth a look
 FEATURE_MIN = 0.10    # keep image features from here up, the lowest the slider goes
 
 _POULTRY = {"domestic chicken", "domestic goose", "indian peafowl", "helmeted guineafowl"}
@@ -95,38 +100,90 @@ def missing_features(raw: dict) -> list[tuple[int, int]]:
             if crop.get("feat") is None and wants_bird_name(crop, FEATURE_MIN)]
 
 
-def interpret(raw: dict, combine: Callable, *, confidence: float, country: Optional[str], region: Optional[str],
-              match_bird: Optional[Callable] = None,
-              bird_names: Optional[dict[str, str]] = None) -> tuple[list[Animal], str]:
-    """Raw output for one file -> (animals, "ok" | "blank" | "review").
+@dataclass
+class Reading:
+    """What one file shows, before bursts and fixes."""
+    animals: list[Animal]
+    status: str                                 # ok | blank | review
+    boxes: dict[str, tuple[int, list]] = field(default_factory=dict)  # name -> (frame, box)
+    best: Optional[tuple[int, list]] = None     # the most solid box, named or not
+    animal_box: bool = False                    # a solid animal box that nobody could name
+
+
+def _is_turkey(crop: dict, minimum: float, combine: Callable) -> bool:
+    top = crop["classes"][0]
+    if top.split(";")[-1] != TURKEY.lower() or crop["scores"][0] < max(TURKEY_MIN, minimum):
+        return False
+    # Asked as if certain, SpeciesNet still says no where turkeys do not live.
+    return combine([top], [1.0], crop["dets"])[0].split(";")[-1] == TURKEY.lower()
+
+
+def _is_empty(crop: dict) -> bool:
+    """A box round a parked truck, a shelter or a stump, in a scene the classifier calls blank."""
+    if crop["classes"][0].split(";")[-1] != "blank" or not crop["dets"]:
+        return False
+    det, blank = crop["dets"][0], crop["scores"][0]
+    return det["label"] == "vehicle" and blank >= 0.50 or \
+        det["label"] == "human" and det["conf"] < SOLID_BOX and blank >= 0.90
+
+
+def read(raw: dict, combine: Callable, *, confidence: float, country: Optional[str], region: Optional[str],
+         match_bird: Optional[Callable] = None, bird_names: Optional[dict[str, str]] = None) -> Reading:
+    """Raw output for one file -> what it shows.
 
     combine(classes, scores, dets) applies SpeciesNet's own rules and returns (label, score).
     match_bird(feature) returns (name, score); None turns bird naming off.
     """
     best: dict[str, Animal] = {}
+    boxes: dict[str, tuple[int, list]] = {}
+    solid, solid_conf, animal_box = None, 0.0, False
     unsure = bool(raw.get("error"))
-    for frame in raw["frames"]:
-        for n, crop in enumerate(frame["crops"]):
+    for f, frame in enumerate(raw["frames"]):
+        main = True  # until a box that is not empty has been seen
+        for crop in frame["crops"]:
             if not crop["classes"]:
                 unsure = True
+                main = False
                 continue
+            det = crop["dets"][0] if crop["dets"] else None
+            box = det.get("bbox") if det else None
+            if box and det["conf"] > solid_conf:
+                solid, solid_conf = (f, box), det["conf"]
             label, score = combine(crop["classes"], crop["scores"], crop["dets"])
             animal = animal_from_label(label, score, country, region, bird_names or {})
             if wants_bird_name(crop, confidence):
-                named = match_bird(crop["feat"]) if match_bird and crop.get("feat") else ("", 0.0)
-                if named[1] >= BIRD_NAME_MIN:
-                    animal = Animal(named[0], named[1], SPECIES, "aves")
-                elif not (animal and animal.cls == "aves" and animal.level == SPECIES and score >= confidence):
-                    animal = Animal(BIRD, bird_score(crop), GROUP, "aves")
+                if _is_turkey(crop, confidence, combine):
+                    animal = Animal(TURKEY, crop["scores"][0], SPECIES, "aves", "phasianidae")
+                else:
+                    named = match_bird(crop["feat"]) if match_bird and crop.get("feat") else ("", 0.0)
+                    if named[1] >= BIRD_NAME_MIN:
+                        animal = Animal(named[0], named[1], SPECIES, "aves")
+                    elif not (animal and animal.cls == "aves" and animal.level == SPECIES and score >= confidence):
+                        animal = Animal(BIRD, bird_score(crop), GROUP, "aves")
             if animal and animal.score >= confidence:
                 if animal.name not in best or best[animal.name].score < animal.score:
                     best[animal.name] = animal
+                    if box:
+                        boxes[animal.name] = (f, box)
+            elif _is_empty(crop):
+                continue
             elif label.split(";")[-1] != "blank":
-                # Weak extra boxes are usually leaves; only a file's main box or a solid one counts.
-                unsure |= n == 0 or bool(crop["dets"]) and crop["dets"][0]["conf"] >= 0.5
+                # Weak extra boxes are usually leaves; only a frame's main box or a solid one counts.
+                firm = det is not None and det["conf"] >= SOLID_BOX
+                unsure |= main or firm
+                animal_box |= firm and det["label"] == "animal" and crop["classes"][0].split(";")[-1] != "blank"
+            main = False
+    if TURKEY in best:  # a flock is one kind of bird; the odd one out is a turkey seen badly
+        best = {n: a for n, a in best.items() if n == TURKEY or a.cls != "aves" or a.score >= SURE_BIRD}
     if best:
-        return list(best.values()), "ok"
-    return [], "review" if unsure else "blank"
+        return Reading(list(best.values()), "ok", boxes, solid, animal_box)
+    return Reading([], "review" if unsure else "blank", boxes, solid, animal_box)
+
+
+def interpret(raw: dict, combine: Callable, **settings) -> tuple[list[Animal], str]:
+    """The animals in one file, and "ok", "blank" or "review"."""
+    reading = read(raw, combine, **settings)
+    return reading.animals, reading.status
 
 
 def names_in(animals: list[Animal]) -> list[Animal]:
@@ -143,9 +200,23 @@ def names_in(animals: list[Animal]) -> list[Animal]:
     return [a for a in animals if not covered(a)]
 
 
+def _with_person(a: Animal) -> int:
+    """Filing order in a photo of a person: a "wild animal" beside someone is nearly always their dog."""
+    if a.cls == "aves" and a.level == SPECIES and a.score >= SURE_BIRD:
+        return 0
+    if a.name == "Domestic Dog":
+        return 1
+    return {HUMAN: 2, SPECIES: 3, DOMESTIC: 3, GROUP: 4, VEHICLE: 5}[a.level]
+
+
 def order_names(animals: list[Animal], counts: dict[str, int], previous: Optional[list[str]] = None) -> list[str]:
-    """Names with the one to file under first: wildlife before pets before people, then the rarest."""
-    names = [a.name for a in sorted(animals, key=lambda a: (a.level, counts.get(a.name, 0), -a.score, a.name))]
+    """Names with the one to file under first: wildlife before pets before people, then the rarest.
+
+    With a clearly visible person, only a sure bird comes before the dog and the person.
+    """
+    person = any(a.level == HUMAN and a.score >= SURE_PERSON for a in animals)
+    names = [a.name for a in sorted(animals, key=lambda a: (_with_person(a) if person else a.level,
+                                                            counts.get(a.name, 0), -a.score, a.name))]
     return list(previous) if previous and set(previous) == set(names) else names
 
 
