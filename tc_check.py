@@ -1,6 +1,7 @@
 """The Check tab: see what a sort did as pictures, and put a wrong name right."""
 from __future__ import annotations
 
+import io
 import os
 import queue
 import sys
@@ -138,7 +139,8 @@ def load_picture(record: Record, size: tuple[int, int], whole: bool = False):
             raise OSError("no picture in this video")
         image = frames[0][1]
     else:
-        with Image.open(path) as opened:
+        # From memory, because Windows cannot move a file that is still open.
+        with Image.open(io.BytesIO(path.read_bytes())) as opened:
             if whole or record.box is None:
                 opened.draft("RGB", size)  # reads a large photo at a fraction of its size
             image = ImageOps.exif_transpose(opened).convert("RGB")
@@ -171,6 +173,7 @@ class CheckTab:
         self._cache: OrderedDict = OrderedDict()
         self._asked: set = set()
         self._window = None
+        self._fixing: Optional[_FixWindow] = None
 
         bar = ctk.CTkFrame(parent, fg_color="transparent")
         bar.pack(fill="x", padx=8, pady=(6, 4))
@@ -327,10 +330,12 @@ class CheckTab:
         self.refresh(keep_page=True)
 
     def right(self, tile: Tile, records: Optional[list[Record]] = None) -> None:
-        self._after(tile, self._fixer.right(records or tile.records))
+        if not self._busy:
+            self._after(tile, self._fixer.right(records or tile.records))
 
     def fix(self, tile: Tile, names: list[str], records: Optional[list[Record]] = None) -> None:
-        self._after(tile, self._fixer.fix(records or tile.records, names))
+        if not self._busy:
+            self._after(tile, self._fixer.fix(records or tile.records, names))
 
     def _after(self, tile: Tile, messages: list[str]) -> None:
         """Take an answered tile off the page and bring the next one in, without redrawing the rest."""
@@ -355,14 +360,16 @@ class CheckTab:
         self._summarise()
 
     def open_fix(self, tile: Tile, records: Optional[list[Record]] = None, over=None) -> None:
-        if not self._busy:
-            _FixWindow(self, tile, records or tile.records, over or self._parent.winfo_toplevel())
+        if not self._busy and self._fixing is None:  # a double click must not open two
+            self._fixing = _FixWindow(self, tile, records or tile.records, over or self._parent.winfo_toplevel())
 
     def open_whole(self, tile: Tile) -> None:
         self._close_window()
         self._window = _Whole(self, tile)
 
     def _close_window(self) -> None:
+        if self._fixing is not None:
+            self._fixing.close()
         if self._window is not None:
             self._window.close()
             self._window = None
@@ -536,6 +543,7 @@ class _FixWindow:
         self.entry.bind("<Down>", lambda e: self.step(1))
         self.entry.bind("<Up>", lambda e: self.step(-1))
         self.win.bind("<Escape>", lambda e: self.close())
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
         self.offer()
         self.draw_chosen()
         self.win.after(120, self.take_focus)  # CustomTkinter raises its own window first
@@ -547,8 +555,10 @@ class _FixWindow:
             self.entry.focus_set()
 
     def close(self) -> None:
-        self.win.grab_release()
-        self.win.destroy()
+        self.tab._fixing = None
+        if self.win.winfo_exists():
+            self.win.grab_release()
+            self.win.destroy()
 
     def offer(self) -> None:
         typed = self.text.get().strip()

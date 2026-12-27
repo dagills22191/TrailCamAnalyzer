@@ -371,3 +371,210 @@ def test_fixing_one_photo_never_changes_its_neighbours(cats, tmp_path):
     assert sorted(p.split("/")[0] for p in before) == ["Bobcat", "Bobcat", "Domestic Cat"]
     cats()
     assert files(cats.out) == before
+
+
+# ---- found in review
+
+def busy(monkeypatch):
+    def refuse(*a, **k):
+        raise PermissionError(13, "in use")
+    monkeypatch.setattr(fx, "refile", refuse)
+    monkeypatch.setattr(fx.time, "sleep", lambda s: None)
+
+
+OSPREY = "Osprey/2026-01-01_08-00-00_Osprey.jpg"
+
+
+def test_undo_cancels_a_move_that_is_still_waiting(desk, monkeypatch):
+    start = desk.tree()
+    with monkeypatch.context() as m:
+        busy(m)
+        desk.fixer.fix([desk.empty], ["Osprey"])
+    assert desk.fixer.undo() == [] and desk.empty.names == ["Blank"]
+    desk.sort()
+    assert desk.tree() == start
+
+
+def test_a_fix_that_could_not_move_can_be_tried_again(desk, monkeypatch):
+    with monkeypatch.context() as m:
+        busy(m)
+        desk.fixer.fix([desk.jay], ["Osprey"])
+        assert desk.jay.names == ["Blue Jay"]
+    assert desk.fixer.fix([desk.jay], ["Osprey"]) == [] and OSPREY in desk.tree()
+
+
+def test_changing_your_mind_cancels_the_earlier_move(desk, monkeypatch):
+    start = desk.tree()
+    with monkeypatch.context() as m:
+        busy(m)
+        desk.fixer.fix([desk.jay], ["Osprey"])
+    desk.fixer.fix([desk.jay], ["Blue Jay"])
+    desk.sort()
+    assert desk.tree() == start
+
+
+def test_undo_finds_a_file_that_a_later_sort_put_there(desk, tmp_path):
+    out, log = tmp_path / "new", ts.logging.getLogger("t")
+
+    def go(dry, **kw):
+        r = ts.run_sort(desk.src, out, 0.4, "USA", "VA", False, dry, log, results_path=desk.results, **kw)
+        desk.fixer.set_records(r.records)
+        return r.records[1]
+    desk.fixer.fix([go(True)], ["Osprey"])
+    now = go(False)
+    assert OSPREY in files(out) and now.names == ["Osprey"]
+    assert desk.fixer.undo() == [] and now.names == ["Blank"] and not now.fixed
+    assert "Blank/2026-01-01_08-00-00_Blank.jpg" in files(out) and OSPREY not in files(out)
+    desk.fixer.fix([now], ["Osprey"])
+    go(False, subfolders=False)
+    desk.fixer.undo()
+    assert not any("Osprey" in p for p in files(out)) and len(files(out)) == 4
+
+
+def test_a_fix_saved_in_another_window_during_a_sort_wins(desk, monkeypatch):
+    real, tree = ts._identify, []
+
+    def meanwhile(*a, **k):
+        got = real(*a, **k)
+        desk.fixer.fix([desk.jay], ["Osprey"])
+        tree.extend(desk.tree())
+        return got
+    monkeypatch.setattr(ts, "_identify", meanwhile)
+    desk.sort()
+    assert OSPREY in tree and desk.tree() == tree
+
+
+def test_a_file_answered_while_others_are_moved_is_left_alone(desk, monkeypatch):
+    desk.sort(name_birds=False)
+    con = sqlite3.connect(desk.results)
+    con.execute("UPDATE placed SET names='[\"Bird\"]' WHERE path LIKE 'blue jay%'")
+    con.commit(), con.close()
+    (desk.out / "Bird").mkdir()
+    old = desk.out / "Bird/2026-01-01_08-00-00_Bird.jpg"
+    (desk.out / JAY1).rename(old)
+    con = sqlite3.connect(desk.results)
+    con.execute("UPDATE placed SET path='bird/2026-01-01_08-00-00_bird.jpg' WHERE path LIKE '%08-00-00_blue jay.jpg'")
+    con.commit(), con.close()
+    real = ts.tc_plan.execute
+
+    def late(*a, **k):
+        f = desk.fixes()
+        f.save({desk.jay.key: ["Bird"]}, [])
+        f.close()
+        real(*a, **k)
+    monkeypatch.setattr(ts.tc_plan, "execute", late)
+    desk.sort()
+    assert old.exists()
+
+
+def test_undo_does_not_erase_a_newer_answer_from_another_window(desk):
+    desk.fixer.fix([desk.jay], ["Osprey"])
+    other = fx.Fixer(desk.fixes, lambda: Store(desk.results, ts.model_id()))
+    r = desk.sort()
+    other.set_records(r.records)
+    other.fix([r.records[0]], ["Bald Eagle"])
+    assert "another window" in desk.fixer.undo()[0]
+    assert desk.answer("20260101_080000.jpg") == ["Bald Eagle"] and any("Bald Eagle" in p for p in desk.tree())
+
+
+def test_fixing_one_copy_leaves_the_users_own_copy(desk):
+    (desk.src / "20260101_090000.jpg").write_bytes((desk.src / "20260101_080000.jpg").read_bytes())
+    desk.sort()
+    mine = desk.out / "Favourites/best.jpg"
+    mine.parent.mkdir()
+    (desk.out / "Blue Jay/2026-01-01_09-00-00_Blue Jay.jpg").rename(mine)
+    desk.sort()
+    ours = next(r for r in desk.records.values() if r.paths == [desk.out / JAY1])
+    desk.fixer.fix([ours], ["Osprey"])
+    assert mine.exists() and OSPREY in desk.tree()
+
+
+def test_a_file_the_user_refiled_after_a_fix_is_left_alone(desk):
+    desk.fixer.fix([desk.jay], ["Osprey"])
+    mine = desk.out / "Bald Eagle/2026-01-01_08-00-00_Bald Eagle.jpg"
+    mine.parent.mkdir()
+    (desk.out / OSPREY).rename(mine)
+    desk.sort()
+    assert mine.exists() and len(desk.tree()) == 4 and not desk.records["20260101_080000.jpg"].fixed
+
+
+def test_a_missing_output_drive_keeps_the_move_waiting(desk):
+    away = desk.out.with_name("unplugged")
+    desk.fixer.fix([desk.jay], ["Osprey"])
+    desk.out.rename(away)
+    assert "next sort" in desk.fixer.undo()[0]
+    away.rename(desk.out)
+    desk.sort()
+    assert JAY1 in desk.tree() and OSPREY not in desk.tree()
+
+
+def test_a_crash_after_the_move_leaves_no_claim_on_the_old_place(desk, monkeypatch):
+    class Killed(BaseException):
+        pass
+
+    def die(*a):
+        raise Killed
+    with monkeypatch.context() as m:
+        m.setattr(Store, "forget_place", die)
+        with pytest.raises(Killed):
+            desk.fixer.fix([desk.jay], ["Osprey"])
+    assert OSPREY in desk.tree()
+    desk.sort()
+    s = Store(desk.results, ts.model_id())
+    assert s.placement(desk.out, JAY1) is None and s.placement(desk.out, OSPREY) == ["Osprey"]
+    s.close()
+    assert len(desk.tree()) == 4
+
+
+def test_an_error_after_the_move_does_not_lose_track_of_the_file(desk, monkeypatch):
+    real = fx.Fixes._open
+
+    def shaky(self):
+        real(self)
+        db = self._db
+
+        class Db:
+            def __getattr__(self, name):
+                return getattr(db, name)
+
+            def __enter__(self):
+                return db.__enter__()
+
+            def __exit__(self, *a):
+                return db.__exit__(*a)
+
+            def execute(self, sql, *a):
+                if sql.startswith("DELETE FROM waiting"):
+                    raise sqlite3.OperationalError("locked")
+                return db.execute(sql, *a)
+        self._db = Db()
+    monkeypatch.setattr(fx.Fixes, "_open", shaky)
+    assert desk.fixer.fix([desk.jay], ["Osprey"]) == [] and desk.jay.paths == [desk.out / OSPREY]
+    monkeypatch.undo()
+
+
+def test_a_fix_from_part_of_the_card_covers_every_copy_the_app_made(desk):
+    twin = desk.src / "20260101_090000.jpg"
+    twin.write_bytes((desk.src / "20260101_080000.jpg").read_bytes())
+    desk.sort()
+    twin.unlink()
+    f = desk.fixes()
+    f.save({desk.jay.key: ["Osprey"]}, [])
+    f.close()
+    desk.sort()
+    assert sum(p.startswith("Osprey/") for p in desk.tree()) == 2 and JAY1 not in desk.tree()
+
+
+@pytest.mark.parametrize("move", [False, True])
+def test_a_fixed_original_inside_the_output_stays_and_is_not_copied(desk, move):
+    before = desk.tree()
+
+    def go(move):
+        return ts.run_sort(desk.out / "Blue Jay", desk.out, 0.4, "USA", "VA", move, False, ts.logging.getLogger("t"),
+                           results_path=desk.results)
+    r = go(move)
+    desk.fixer.set_records(r.records)
+    desk.fixer.fix([r.records[0]], ["Osprey"])
+    assert desk.tree() == before
+    go(False)
+    assert desk.tree() == before

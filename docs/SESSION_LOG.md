@@ -8,6 +8,7 @@ Newest first. Each entry cites its commits; `git log` is the full backstop.
 - **Check tab:** doubtful results as pictures, with Right, Fix and Undo. Fixes are saved by content in their own file before anything moves, and later sorts never undo them.
 - Of 100 random files moved from `Review` to `Blank`, none showed an animal; at least 2 showed a person far away.
 - With 33,635 files loaded, the tab opens in about 1.9 s. Sorting them again from saved results takes about 2 minutes, nearly all of it reading the files.
+- Two independent reviews found 13 or so problems with fixes and undo (a waiting move surviving an undo, a second window, an unplugged drive, copies the user had filed). Fixed, each with a test that failed before.
 - Thresholds were chosen on the same photos they were measured on. **Still to do before release:** a card the rules have not seen, and a sort with each installed version.
 
 ## 2026-12-26 — 1.5.0 (released)

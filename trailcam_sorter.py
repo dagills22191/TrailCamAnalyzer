@@ -1060,7 +1060,16 @@ def run_sort(
     notices: list[str] = []
 
     results_path = results_path or tc_store.default_path()
-    tc_fixes.Fixes(tc_fixes.fixes_path(results_path)).close()  # raises now, not later, if they cannot be read
+    fixes = tc_fixes.Fixes(tc_fixes.fixes_path(results_path))  # raises if the user's fixes cannot be read
+    try:
+        if not dry_run and fixes.waiting(dest_root):  # before the scan, which could list a file that is about to move
+            store = tc_store.Store(results_path, model_id(), log)
+            try:
+                tc_fixes.finish_waiting(fixes, store, dest_root, log)
+            finally:
+                store.close()
+    finally:
+        fixes.close()
 
     log.info("Source : %s", source)
     log.info("Output : %s", dest_root)
@@ -1102,8 +1111,8 @@ def run_sort(
     progress(0.05)
 
     # 2. Identify whatever has no saved result
-    fixes = tc_fixes.Fixes(tc_fixes.fixes_path(results_path))
     store = tc_store.Store(results_path, model_id(), log)
+    fixes = None
     try:
         raws, combine, matcher, reused = _identify(
             files, store, country, region, name_birds, device, confidence, log, timings, notices,
@@ -1113,8 +1122,8 @@ def run_sort(
         check()
         status("Previewing (dry run)…" if dry_run else "Copying files…")
         sort_start = time.perf_counter()
-        if not dry_run:
-            tc_fixes.finish_waiting(fixes, store, dest_root, log)
+        # Read again: identifying can take hours, and another window may have saved fixes meanwhile.
+        fixes = tc_fixes.Fixes(tc_fixes.fixes_path(results_path))
         from tc_birds import common_names
 
         def reading_of(key):
@@ -1140,12 +1149,16 @@ def run_sort(
             check()
             progress(0.90 + 0.10 * i / max(len(plan), 1))
 
-        tc_plan.execute(plan, dest_root, store, log, dry_run=dry_run, step=step)
+        tc_plan.execute(plan, dest_root, store, log, dry_run=dry_run, step=step,
+                         answered=lambda i: fixes.latest(files[i][2]) != jobs[i].fixed)
+        if not dry_run:
+            _refile_other_copies(plan, jobs, dest_root, store, subfolders, log)
         records = _records(plan, jobs, files, answers, bursts, raws, store, source, dest_root,
                            subfolders=subfolders, move=move, dry_run=dry_run)
     finally:
         store.close()
-        fixes.close()
+        if fixes is not None:
+            fixes.close()
     timings["sort_files"] = time.perf_counter() - sort_start
     timings["total_pipeline"] = time.perf_counter() - run_start
 
@@ -1204,6 +1217,24 @@ def run_sort(
     return result
 
 
+def _refile_other_copies(plan, jobs, dest_root, store, subfolders, log):
+    """A fix covers every identical copy the app put in the output, not only the one matched to a source file."""
+    taken = set()
+    for action, job in zip(plan, jobs):
+        if not job.fixed or action.error:
+            continue
+        for n, path in enumerate(action.extra):
+            if not store.placement(dest_root, path.relative_to(dest_root).as_posix()) or \
+                    tc_plan.right_place(dest_root, path, job.fixed, subfolders):
+                continue
+            dst = tc_plan.free_path(dest_root, job.when, job.fixed, path.suffix, subfolders, taken)
+            try:
+                tc_plan.refile(dest_root, path, dst, job.fixed, store)
+                action.extra[n] = dst
+            except OSError as e:
+                log.warning("Could not move another copy of %s: %s", action.src.name, e)
+
+
 def _records(plan, jobs, files, answers, bursts, raws, store, source, dest_root, *, subfolders, move, dry_run):
     """One record per file for the Check tab, saying where each file really is."""
     burst_of = {i: n for n, burst in enumerate(bursts) for i in burst}
@@ -1220,10 +1251,10 @@ def _records(plan, jobs, files, answers, bursts, raws, store, source, dest_root,
         frames = raws[key]["frames"]
         records.append(tc_fixes.Record(
             key=key, source=path, when=event_key, root=dest_root, subfolders=subfolders, names=names,
-            suggested=list(action.names), status=job.status, paths=paths,
+            suggested=list(action.automatic), status=job.status, paths=paths,
             score=next((a.score for a in job.animals if a.name == names[0]), 0.0),
-            is_original=not move and bool(paths) and source in paths[0].parents,
-            renamed=how == tc_bursts.ANOTHER, by_burst=bool(how), burst=burst_of.get(i), fixed=job.fixed is not None,
+            is_original=bool(paths) and source in paths[0].parents and (not move or action.kind == tc_plan.SKIP),
+            renamed=how == tc_bursts.ANOTHER, by_burst=bool(how), burst=burst_of.get(i), fixed=job.fixed is not None and (not paths or names == job.fixed or path in paths),
             at=frames[frame].get("at") if frame < len(frames) else None, box=box))
     return records
 
@@ -1308,16 +1339,14 @@ def _identify(files, store, country, region, name_birds, device, confidence, log
         for n, key in enumerate(unnamed, 1):
             if encoder and who.finish(paths[key], raws[key], paths[key].suffix.lower() in VIDEO_EXTS):
                 store.put(key, raws[key])
-            if n % 8 == 0:
-                store.flush()
+            store.flush()
             advance(1, f"Naming birds: {n} of {len(unnamed)}")
         for kind, batch, weight in (("photos", photos, 1), ("videos", videos, 4)):
             for n, (path, raw) in enumerate(getattr(who, kind)(list(batch)), 1):
                 key = batch[path]
                 raws[key] = raw
                 store.put(key, raw)
-                if n % 8 == 0 or kind == "videos":  # do not keep other windows waiting
-                    store.flush()
+                store.flush()  # every time, so another window never waits long to save a fix
                 if preview_callback and kind == "photos" and (n % 8 == 1 or n == len(batch)):
                     animals = [a for a in names_for(raw, confidence)[0] if a.level < tc_labels.HUMAN]
                     if animals:
@@ -1933,7 +1962,7 @@ class TrailCamGUI:
         results = tc_store.default_path()
         quiet = logging.getLogger("trailcam_check")
         fixer = tc_fixes.Fixer(lambda: tc_fixes.Fixes(tc_fixes.fixes_path(results)),
-                               lambda: tc_store.Store(results, model_id(), quiet))
+                               lambda: tc_store.Store(results, model_id(), quiet, wait=5))
         self.check = tc_check.CheckTab(self.tabs.tab("Check"), ctk, THEME, fixer, self._on_check_count)
 
     def _on_check_count(self, count: int):

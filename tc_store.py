@@ -34,7 +34,9 @@ class Store:
     If the database cannot be used, the same calls work from memory for this run.
     """
 
-    def __init__(self, path: Optional[Path], model: str, log: Optional[logging.Logger] = None):
+    def __init__(self, path: Optional[Path], model: str, log: Optional[logging.Logger] = None,
+                 wait: float = 30):
+        self._wait = wait  # seconds to wait for another window that is saving
         self._model = model
         self._log = log or logging.getLogger(__name__)
         self._raw: dict[str, dict] = {}
@@ -59,7 +61,7 @@ class Store:
             self._give_up(e)
 
     def _open(self, path: Path) -> None:
-        self._db = sqlite3.connect(path, timeout=30)  # another window may be saving
+        self._db = sqlite3.connect(path, timeout=self._wait)
         self._db.execute("CREATE TABLE IF NOT EXISTS results(key TEXT, model TEXT, raw TEXT, PRIMARY KEY(key, model))")
         self._db.execute("CREATE TABLE IF NOT EXISTS placed(root TEXT, path TEXT, names TEXT, PRIMARY KEY(root, path))")
         # A table of its own, so version 1.5 can still use this file.

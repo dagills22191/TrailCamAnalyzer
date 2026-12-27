@@ -76,7 +76,7 @@ Results are stored per file, by content, in `%LOCALAPPDATA%\TrailCamSorter\resul
 
 Fixes made in the Check tab are kept separately, in `fixes.db` in the same folder. Keep that file. If it cannot be read, a sort stops before touching anything.
 
-**When names improve:** if a later run gives a file a better name, the app moves its own earlier copy to the new folder instead of making a second one. It never moves a named file back to a vague folder, and it leaves files you moved or renamed yourself where they are.
+**When names improve:** if a later run gives a file a better name, the app moves its own earlier copy to the new folder instead of making a second one. It never moves a named file back to a vague folder, and it leaves files you moved or renamed yourself where they are, unless you click Fix on one.
 
 ---
 
@@ -173,7 +173,7 @@ python trailcam_sorter.py   # from source
   - **Right** keeps the name and remembers it
   - **Fix** lets you search for or type one or more names, or choose **Nothing there** or **Not sure**. The first name is the folder
   - **Undo last fix** steps back through everything since the app was opened
-  - Only sorted copies move. Originals on the card are never touched
+  - Only sorted copies move. Originals on the card are never touched, unless **Move** is on for the sort
 - **Summary** — appears after a run completes with species counts and timing
 
 ### Cancel behavior

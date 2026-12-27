@@ -47,6 +47,7 @@ class Action:
     old: Optional[Path] = None      # relabel only: the earlier copy to move
     extra: list[Path] = field(default_factory=list)  # other earlier copies, left alone
     error: Optional[str] = None     # set when the file could not be copied or moved
+    automatic: list[str] = field(default_factory=list)  # names without the user's fix
     actual: list[str] = field(default_factory=list)  # names the file really has afterwards
     by_burst: bool = False
     original_left: bool = False     # Move copied the file but could not remove the original
@@ -134,7 +135,7 @@ def make_plan(jobs: list[Job], dest_root: Path, source: Path, store: Store, *,
     def placed(path: Path) -> Optional[list[str]]:
         return store.placement(dest_root, path.relative_to(dest_root).as_posix())
 
-    def filed_as(path: Path, fixed: bool) -> Optional[list[str]]:
+    def filed_as(path: Path) -> Optional[list[str]]:
         """Names on an earlier copy the app may move, or None when it must be left alone."""
         if _inside(path, source):
             return None
@@ -142,7 +143,7 @@ def make_plan(jobs: list[Job], dest_root: Path, source: Path, store: Store, *,
         if names:
             return names
         old = label_of(dest_root, path)
-        return old.split(" + ") if old and (fixed or is_vague(old)) else None
+        return [old] if old and is_vague(old) else None
 
     def really(path: Path, names: list[str]) -> list[str]:
         """The names a file that stays put is really filed under."""
@@ -181,6 +182,8 @@ def make_plan(jobs: list[Job], dest_root: Path, source: Path, store: Store, *,
             """
             if not _inside(path, source):
                 return True
+            if job.fixed and path == job.src and not move and label_of(dest_root, path):
+                return True  # the user's own file, already sorted: a fix gives it a name, not a second copy
             return right_place(dest_root, path, wanted(placed(path)), subfolders)
 
         found = [p for p in index.get(size, [])
@@ -189,7 +192,7 @@ def make_plan(jobs: list[Job], dest_root: Path, source: Path, store: Store, *,
         if found:
             def options():
                 for p in found:
-                    old = filed_as(p, bool(job.fixed))
+                    old = filed_as(p)
                     new = wanted(old)
                     rank = 0 if right_place(dest_root, p, new, subfolders) else 1 if old else 2
                     yield rank, not p.name.startswith(stamp), str(p), p, new, old
@@ -212,6 +215,9 @@ def make_plan(jobs: list[Job], dest_root: Path, source: Path, store: Store, *,
         kind = RELABEL if chosen is not None else MOVE if move else COPY
         plan.append(Action(kind, job.src, names, dst, chosen, extra, actual=names,
                            by_burst=job.by_burst and not job.fixed))
+    for action, job in zip(plan, jobs):
+        action.automatic = action.names if not job.fixed else \
+            {"blank": [BLANK], "review": [REVIEW]}.get(job.status) or order_names(job.animals, counts)
     _free_twins(plan)
     return plan
 
@@ -287,14 +293,20 @@ def refile(root: Path, old: Path, dst: Path, names: list[str], store: Store, by_
 
 
 def execute(plan: list[Action], dest_root: Path, store: Store, log: logging.Logger, *, dry_run: bool = False,
-            step: Optional[Callable[[int], None]] = None) -> None:
-    """Carry out a plan. step(i) is called before each action and may raise to stop."""
+            step: Optional[Callable[[int], None]] = None, answered: Optional[Callable[[int], bool]] = None) -> None:
+    """Carry out a plan. step(i) is called before each action and may raise to stop.
+
+    answered(i) says whether the user has fixed that file since the plan was made; it is then left alone.
+    """
     prefix = "[DRY RUN] " if dry_run else ""
     for i, action in enumerate(plan):
         if step:
             step(i)
         for path in action.extra:
             log.info("%sAnother copy of %s was left at %s", prefix, action.src.name, path.relative_to(dest_root))
+        if action.kind == RELABEL and not dry_run and answered and answered(i):
+            action.kind, action.dst = SKIP, action.old
+            action.actual = store.placement(dest_root, action.old.relative_to(dest_root).as_posix()) or action.actual
         if action.kind in (SKIP, DUPLICATE):
             log.debug("%s%s %s", prefix, action.kind.upper(), action.src.name)
             continue
