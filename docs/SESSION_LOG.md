@@ -2,6 +2,14 @@
 
 Newest first. Each entry cites its commits; `git log` is the full backstop.
 
+## 2026-12-27 — 1.6.0 (built, not released)
+
+- **Filing rules** for turkeys, people with dogs, empty scenes, and bursts, all from saved results. On 33,635 real files: `Review` 4,253 to 1,038, `Mammal` 739 to 301, known wrong rare names 27 to 5. On the feeder card, 6 of 1,228 files are filed differently.
+- **Check tab:** doubtful results as pictures, with Right, Fix and Undo. Fixes are saved by content in their own file before anything moves, and later sorts never undo them.
+- Of 100 random files moved from `Review` to `Blank`, none showed an animal; at least 2 showed a person far away.
+- With 33,635 files loaded, the tab opens in about 1.9 s. Sorting them again from saved results takes about 2 minutes, nearly all of it reading the files.
+- Thresholds were chosen on the same photos they were measured on. **Still to do before release:** a card the rules have not seen, and a sort with each installed version.
+
 ## 2026-12-26 — 1.5.0 (released)
 
 - **Birds get names:** BioCLIP 2 names each bird SpeciesNet finds, choosing from per-state and per-country lists made once with BirdNET's location model. SpeciesNet's own state list was unusable for birds (it lacked Carolina Wren in Virginia).

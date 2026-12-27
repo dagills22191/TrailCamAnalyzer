@@ -198,6 +198,7 @@ class Record:
     paths: list[Path] = field(default_factory=list)  # sorted copies; empty after a dry run
     is_original: bool = False    # the sorted file is the user's own original, so it stays
     renamed: bool = False        # given another species by its burst
+    by_burst: bool = False       # any name that came from its burst, so the score is another photo's
     burst: Optional[int] = None
     fixed: bool = False
     at: Optional[float] = None   # where in a video the animal was found

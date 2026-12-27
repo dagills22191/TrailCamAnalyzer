@@ -7,7 +7,8 @@ Automatically identifies animals in trail camera photos and videos using Google 
 - Identifies 2000+ species (plus vehicles, birds, etc.) using Google SpeciesNet — runs on CPU, no GPU required
 - **Names birds** — a second model picks among the birds that really occur in your state or country, and leaves a bird in `Bird/` when it isn't sure
 - **Looks at every photo and video itself** — videos are identified from their own frames (three, then six more if nothing is found)
-- **Several species in one photo** — one copy, filed under the less common one, with every name in the filename
+- **Several species in one photo** — one copy, filed under the less common one, with every name in the filename. With a person in the photo, it goes under `Domestic Dog` or `Human` unless there is a clearly identified bird
+- **Check and fix** — the Check tab shows the doubtful results as pictures. Click **Right** or **Fix**, and the app moves the file and remembers your answer
 - **Plain folder names** — a real species, or `Bird`, `Squirrel`, `Mammal` or `Other Animal` when that's all it can tell
 - Renames all output files to `yyyy-mm-dd_HH-MM-SS_Species Name.ext` for easy browsing and sorting
 - Puts files with no animal found in `Blank/`, so nothing is silently left out. Skim that folder: a small or brief visitor can be missed
@@ -49,6 +50,12 @@ Automatically identifies animals in trail camera photos and videos using Google 
 ```
 
 ## Upgrading
+
+### To v1.6.0
+
+- No new download, and saved results are reused: sorting an old card again takes seconds.
+- Many empty scenes that went to `Review/` now go to `Blank/`. A person or vehicle far in the distance can end up there too.
+- Files already sorted by 1.5 can move out of `Review/` or `Mammal/`. A file under a wrong species stays there until you fix it in the Check tab.
 
 ### To v1.5.0
 
@@ -274,6 +281,7 @@ Use `--no-exif-timestamps` to force strict filename-only behavior.
 
 - Model weights are cached in `~/.cache/huggingface/` and `~/.cache/kagglehub/` after the first run
 - Saved results live in `%LOCALAPPDATA%\TrailCamSorter\results.db`. Deleting that file is safe; the next run identifies everything again
+- Your fixes from the Check tab live beside it in `fixes.db`. **Keep that file**: deleting it forgets every fix. If it cannot be read, the app stops before sorting instead of undoing your work
 - **When names improve:** if a later run gives a file a better name, the app moves its own earlier copy to the new folder instead of making a second one. It never moves a named file back to a vague folder, and it leaves files you moved or renamed yourself where they are.
 - SpeciesNet covers 2000+ species trained on 65M images (MegaDetector + EfficientNet V2 ensemble)
 - On Windows, run inside a `conda activate trailcam` session or use the full Python path
@@ -290,7 +298,7 @@ Each non-dry run writes `_sort_report.json` to the output folder.
 ```json
 {
   "generated": "2026-12-26T16:39:01",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "total_files_sorted": 471,
   "summary": {
     "files_scanned": 471, "photos": 350, "videos": 121,
@@ -307,7 +315,9 @@ Each non-dry run writes `_sort_report.json` to the output folder.
       "animals": [ { "name": "White-Tailed Deer", "confidence": 0.992 } ],
       "result": "ok",
       "action": "copy",
-      "output": "White-Tailed Deer/2024-06-15_08-30-12_White-Tailed Deer.jpg"
+      "output": "White-Tailed Deer/2024-06-15_08-30-12_White-Tailed Deer.jpg",
+      "name_from_burst": false,
+      "fixed_by_user": null
     }
   ]
 }

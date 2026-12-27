@@ -53,6 +53,12 @@ def region_key(country: Optional[str], region: Optional[str]) -> Optional[str]:
     return state if region and state in regions else country if country in regions else None
 
 
+def birds_of(country: Optional[str], region: Optional[str]) -> list[str]:
+    """Common names of the birds that live here."""
+    key, lists = region_key(country, region), _lists()
+    return [lists["species"][i][1] for i in lists["regions"][key]] if key else []
+
+
 class BirdMatcher:
     """Matches saved image features against the birds of one region."""
 

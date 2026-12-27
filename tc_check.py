@@ -1,0 +1,717 @@
+"""The Check tab: see what a sort did as pictures, and put a wrong name right."""
+from __future__ import annotations
+
+import os
+import queue
+import sys
+from collections import Counter, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Iterable, Optional
+
+from tc_fixes import Fixer, Record, check_name
+from tc_labels import BLANK, REVIEW, tidy
+
+RARE = 5       # a folder this small in one sort is worth a look
+UNSURE = 0.60  # so is a name less certain than this
+PAGE = 60      # tiles on screen at once
+NEEDS = "Needs a look"
+_VIDEO = {".mp4", ".avi", ".mov"}
+
+
+# ---------------------------------------------------------------- what to show
+
+@dataclass
+class Tile:
+    records: list[Record]
+    reason: str
+
+    @property
+    def first(self) -> Record:
+        return self.records[0]
+
+
+def needs_a_look(records: list[Record]) -> list[tuple[Record, str]]:
+    """Doubtful files and why, the likeliest mistakes first. Files the user has answered are left out."""
+    sizes = Counter(r.folder for r in records)
+    found = []
+    for r in records:
+        if r.fixed or r.folder == BLANK:
+            continue
+        size = sizes[r.folder]
+        if r.folder == REVIEW:
+            rank, why = 3, "not sure"
+        elif r.renamed:
+            rank, why = 0, "named to match the photos around it"
+        elif size <= RARE:
+            rank, why = 1, "only 1 file" if size == 1 else f"only {size} files"
+        elif r.score < UNSURE and r.names == r.suggested:
+            rank, why = 2, "not very sure"
+        else:
+            continue
+        found.append(((rank, size if rank == 1 else 0, r.folder if rank == 1 else "", r.when, r.source.name), r, why))
+    return [(r, why) for _, r, why in sorted(found, key=lambda f: f[0])]
+
+
+def fold(found: Iterable[tuple[Record, str]]) -> list[Tile]:
+    """One tile for the photos of a burst that share their names. Photos renamed by a burst stay single."""
+    tiles: list[Tile] = []
+    seen: dict[tuple, Tile] = {}
+    for r, why in found:
+        spot = (r.burst, tuple(r.names), r.fixed) if r.burst is not None and not r.renamed else None
+        if spot in seen:
+            seen[spot].records.append(r)
+            continue
+        tile = Tile([r], why)
+        tiles.append(tile)
+        if spot is not None:
+            seen[spot] = tile
+    return tiles
+
+
+def tiles_for(records: list[Record], show: str) -> list[Tile]:
+    if show == NEEDS:
+        return fold(needs_a_look(records))
+    chosen = sorted((r for r in records if r.folder == show), key=lambda r: (r.when, r.source.name))
+    return fold((r, "checked by you" if r.fixed else "") for r in chosen)
+
+
+def suggestions(text: str, used: list[str], known: list[str], limit: int = 40) -> list[str]:
+    """Names to offer: ones already used first, then better matches first."""
+    words = " ".join(text.lower().split())
+    first: dict[str, str] = {}
+    for n in [*used, *known]:
+        first.setdefault(n.lower(), n)
+    names = [n for n in first.values() if n not in (BLANK, REVIEW)]
+    mine = {n.lower() for n in used}
+    if not words:
+        return [n for n in names if n.lower() in mine][:limit]
+
+    def rank(n: str):
+        low = n.lower()
+        spaced = f" {low.replace('-', ' ')} "
+        near = 0 if f" {words} " in spaced else 1 if low.startswith(words) else 2 if f" {words}" in spaced else 3
+        return near == 3, near > 0, low not in mine, near
+    hits = [n for n in names if words in n.lower() or words in n.lower().replace("-", " ")]
+    return sorted(hits, key=rank)[:limit]
+
+
+def caption(tile: Tile) -> tuple[str, str]:
+    """The two lines under a picture."""
+    r = tile.first
+    name = " + ".join(r.names[:3])
+    if r.score and r.folder not in (BLANK, REVIEW) and not r.fixed and not r.by_burst:
+        name += f"  {r.score:.0%}"
+    notes = []
+    if len(tile.records) > 1:
+        notes.append(f"{len(tile.records)} photos")
+    if r.names != r.suggested and not r.fixed:
+        notes.append("now looks like " + " + ".join(r.suggested[:3]))
+    elif tile.reason:
+        notes.append(tile.reason)
+    return name, " · ".join(notes)
+
+
+# ---------------------------------------------------------------- pictures
+
+def crop_area(width: int, height: int, box: Optional[list[float]], shape: float) -> tuple[int, int, int, int]:
+    """The part of a picture to show: the animal with room around it, or everything."""
+    if box is None:
+        return 0, 0, width, height
+    x, y, w, h = box[0] * width, box[1] * height, box[2] * width, box[3] * height
+    wide = min(max(w * 1.6, h * 1.6 * shape, width * 0.2), width)
+    tall = min(wide / shape, height)
+    left = min(max(x + w / 2 - wide / 2, 0), width - wide)
+    top = min(max(y + h / 2 - tall / 2, 0), height - tall)
+    return int(left), int(top), max(int(left + wide), int(left) + 1), max(int(top + tall), int(top) + 1)
+
+
+def load_picture(record: Record, size: tuple[int, int], whole: bool = False):
+    """A photo, or the video frame where the animal was found, at most size pixels."""
+    from PIL import Image, ImageOps
+    path = record.picture
+    if path.suffix.lower() in _VIDEO:
+        from tc_identify import video_frames
+        frames = video_frames(path, [record.at if record.at is not None else 0.1])
+        if not frames:
+            raise OSError("no picture in this video")
+        image = frames[0][1]
+    else:
+        with Image.open(path) as opened:
+            if whole or record.box is None:
+                opened.draft("RGB", size)  # reads a large photo at a fraction of its size
+            image = ImageOps.exif_transpose(opened).convert("RGB")
+    if not whole:
+        image = image.crop(crop_area(image.width, image.height, record.box, size[0] / size[1]))
+    fit = min(size[0] / image.width, size[1] / image.height)
+    if whole:
+        fit = min(fit, 1.0)
+    return image.resize((max(1, round(image.width * fit)), max(1, round(image.height * fit))))
+
+
+# ---------------------------------------------------------------- the tab
+
+class CheckTab:
+    PICTURE = (236, 158)
+
+    def __init__(self, parent, ctk, theme: dict, fixer: Fixer, on_count: Callable[[int], None]):
+        self._ctk, self._theme, self._fixer, self._on_count = ctk, theme, fixer, on_count
+        self._parent = parent
+        self._records: list[Record] = []
+        self._known: list[str] = []
+        self._tiles: list[Tile] = []
+        self._page = 0
+        self._cards: list[_Card] = []
+        self._columns = 3
+        self._busy = False
+        self._building = None
+        self._pool = ThreadPoolExecutor(4, thread_name_prefix="pictures")
+        self._ready: queue.Queue = queue.Queue()
+        self._cache: OrderedDict = OrderedDict()
+        self._asked: set = set()
+        self._window = None
+
+        bar = ctk.CTkFrame(parent, fg_color="transparent")
+        bar.pack(fill="x", padx=8, pady=(6, 4))
+        text = dict(text_color=theme["text"], font=ctk.CTkFont(size=12))
+        ctk.CTkLabel(bar, text="Show", **text).pack(side="left", padx=(4, 6))
+        self._show = ctk.StringVar(value=NEEDS)
+        self._menu = ctk.CTkOptionMenu(
+            bar, values=[NEEDS], width=220, height=28, command=self._on_show,
+            fg_color=theme["input"], button_color=theme["border"], button_hover_color=theme["close_hi"],
+            text_color=theme["text"])
+        self._menu.pack(side="left")
+        self._count = ctk.CTkLabel(bar, text="", **text)
+        self._count.pack(side="left", padx=12)
+        self._undo = self.button(bar, "Undo last fix", self._on_undo, width=110)
+        self._undo.pack(side="right", padx=(6, 4))
+        self._next = self.button(bar, "Next", lambda: self._turn(1), width=54)
+        self._next.pack(side="right", padx=2)
+        self._back = self.button(bar, "Back", lambda: self._turn(-1), width=54)
+        self._back.pack(side="right", padx=2)
+
+        self._message = ctk.CTkLabel(parent, text="", text_color=theme["warn"], anchor="w", justify="left",
+                                     wraplength=720, font=ctk.CTkFont(size=12))
+        self._empty = ctk.CTkLabel(parent, text="", text_color=theme["dim"], justify="center",
+                                   font=ctk.CTkFont(size=13))
+        self._area = ctk.CTkScrollableFrame(parent, fg_color=theme["bg"])  # "transparent" does not re-theme
+        self._area.bind("<Configure>", self._on_resize, add="+")
+        self.clear()
+
+    def button(self, parent, text, command, main=False, **kw):
+        t = self._theme
+        colors = dict(fg_color=t["accent"], hover_color=t["accent_hi"], text_color=t["on_accent"],
+                      text_color_disabled=t["on_accent"]) if main else \
+            dict(fg_color=t["input"], hover_color=t["close_hi"], text_color=t["text"], border_width=1,
+                 border_color=t["border"])
+        return self._ctk.CTkButton(parent, text=text, command=command, height=28,
+                                   font=self._ctk.CTkFont(size=12), **{**colors, **kw})
+
+    # ---- from the app
+
+    def clear(self, text: str = "Sort some photos first, then check the results here.") -> None:
+        self.show([], [], text)
+
+    def show(self, records: list[Record], known: list[str], text: str = "") -> None:
+        """List a finished sort."""
+        self._close_window()
+        self._records, self._known = records, known
+        self._fixer.set_records(records)
+        self._cache.clear()
+        self._idle = text
+        self._show.set(NEEDS)
+        self._say([])
+        self.refresh()
+
+    def set_busy(self, busy: bool) -> None:
+        """While a sort runs the tab can be looked at, not used."""
+        self._busy = busy
+        if busy:
+            self._close_window()
+        self._say(["A sort is running. You can fix names when it is done."] if busy and self._records else [])
+        self._set_buttons()
+
+    # ---- drawing
+
+    def refresh(self, keep_page: bool = False) -> None:
+        self._tiles = tiles_for(self._records, self._show.get())
+        self._page = min(self._page, max(0, (len(self._tiles) - 1) // PAGE)) if keep_page else 0
+        self._draw()
+
+    def _draw(self) -> None:
+        self._summarise()
+        wanted = self._tiles[self._page * PAGE:(self._page + 1) * PAGE]
+        if self._building:
+            self._parent.after_cancel(self._building)
+            self._building = None
+        self._asked.clear()
+        for card in self._cards[len(wanted):]:
+            card.put(None)
+        if not wanted:
+            self._area.pack_forget()
+            self._empty.configure(text=self._idle or (
+                "Nothing needs a look. Use Show to look through a folder." if self._show.get() == NEEDS
+                else "Nothing here."))
+            self._empty.pack(expand=True)
+            return
+        self._empty.pack_forget()
+        self._area.pack(fill="both", expand=True, padx=4, pady=(0, 6))
+        self._area._parent_canvas.yview_moveto(0)
+        self._fill(wanted, 0)
+
+    def _fill(self, wanted: list[Tile], start: int) -> None:
+        """A few tiles at a time, so the window never freezes."""
+        self._building = None
+        for i in range(start, min(start + 9, len(wanted))):
+            if i == len(self._cards):
+                self._cards.append(_Card(self))
+            self._cards[i].put(wanted[i])
+        self._arrange()
+        if start + 9 < len(wanted):
+            self._building = self._parent.after(1, lambda: self._fill(wanted, start + 9))
+
+    def _arrange(self) -> None:
+        shown = [c for c in self._cards if c.tile is not None]
+        for i, card in enumerate(shown):
+            card.place(i // self._columns, i % self._columns)
+
+    def _on_resize(self, event) -> None:
+        scale = self._ctk.ScalingTracker.get_widget_scaling(self._area) or 1.0
+        columns = max(1, int(event.width / scale) // (self.PICTURE[0] + 14))
+        if columns != self._columns:
+            self._columns = columns
+            self._arrange()
+
+    def _summarise(self) -> None:
+        needs = self._tiles if self._show.get() == NEEDS else tiles_for(self._records, NEEDS)
+        folders = Counter(r.folder for r in self._records)
+        self._menu.configure(values=[f"{NEEDS} ({len(needs)})"] + [f"{n} ({c})" for n, c in sorted(folders.items())])
+        self._menu.set(self._show.get())
+        pages = (len(self._tiles) - 1) // PAGE + 1
+        left = f"{len(self._tiles):,} " + ("left" if self._show.get() == NEEDS else "shown")
+        self._count.configure(text="" if not self._records else
+                              left + (f" · page {self._page + 1} of {pages}" if pages > 1 else ""))
+        self._on_count(len(needs))
+        self._set_buttons()
+
+    def _set_buttons(self) -> None:
+        def state(on):
+            return "normal" if on else "disabled"
+        self._undo.configure(state=state(self._fixer.can_undo and not self._busy))
+        self._back.configure(state=state(self._page > 0))
+        self._next.configure(state=state((self._page + 1) * PAGE < len(self._tiles)))
+        for card in self._cards:
+            card.enable(not self._busy)
+
+    def _say(self, messages: list[str]) -> None:
+        if not messages:
+            self._message.pack_forget()
+            return
+        more = f"\n… and {len(messages) - 3} more." if len(messages) > 3 else ""
+        self._message.configure(text="\n".join(messages[:3]) + more)
+        self._message.pack(side="bottom", fill="x", padx=14, pady=(0, 6))
+
+    # ---- what the user does
+
+    def _on_show(self, value: str) -> None:
+        self._show.set(value.rsplit(" (", 1)[0])
+        self.refresh()
+
+    def _turn(self, by: int) -> None:
+        self._page += by
+        self._draw()
+
+    def _on_undo(self) -> None:
+        self._say(self._fixer.undo())
+        self.refresh(keep_page=True)
+
+    def right(self, tile: Tile, records: Optional[list[Record]] = None) -> None:
+        self._after(tile, self._fixer.right(records or tile.records))
+
+    def fix(self, tile: Tile, names: list[str], records: Optional[list[Record]] = None) -> None:
+        self._after(tile, self._fixer.fix(records or tile.records, names))
+
+    def _after(self, tile: Tile, messages: list[str]) -> None:
+        """Take an answered tile off the page and bring the next one in, without redrawing the rest."""
+        self._say(messages)
+        gone = [t for t in self._tiles if any(r.fixed for r in t.records)] if self._show.get() == NEEDS else []
+        if gone != [tile] or any(not r.fixed for r in tile.records):
+            place = self._area._parent_canvas.yview()[0]
+            self.refresh(keep_page=True)
+            self._parent.after(60, lambda: self._area._parent_canvas.yview_moveto(place))
+            return
+        self._tiles.remove(tile)
+        if not self._tiles[self._page * PAGE:(self._page + 1) * PAGE]:
+            self._page = max(0, self._page - 1)
+            self._draw()
+            return
+        card = next(c for c in self._cards if c.tile is tile)
+        self._cards.remove(card)
+        self._cards.append(card)
+        last = (self._page + 1) * PAGE - 1
+        card.put(self._tiles[last] if last < len(self._tiles) else None)
+        self._arrange()
+        self._summarise()
+
+    def open_fix(self, tile: Tile, records: Optional[list[Record]] = None, over=None) -> None:
+        if not self._busy:
+            _FixWindow(self, tile, records or tile.records, over or self._parent.winfo_toplevel())
+
+    def open_whole(self, tile: Tile) -> None:
+        self._close_window()
+        self._window = _Whole(self, tile)
+
+    def _close_window(self) -> None:
+        if self._window is not None:
+            self._window.close()
+            self._window = None
+
+    def used_names(self) -> list[str]:
+        folders = Counter(n for r in self._records for n in r.names)
+        return [n for n, _ in folders.most_common() if n not in (BLANK, REVIEW)]
+
+    # ---- pictures in the background
+
+    def picture(self, record: Record, size: tuple[int, int], whole: bool, done: Callable) -> None:
+        """Call done(image or None) on this thread, now or once it is loaded."""
+        spot = (str(record.source), size, whole)
+        if spot in self._cache:
+            self._cache.move_to_end(spot)
+            done(self._cache[spot])
+            return
+        if not self._asked:
+            self._parent.after(30, self._collect)
+        ticket = object()
+        self._asked.add(ticket)
+        asked = self._asked
+
+        def work():
+            if ticket not in asked:
+                return  # the page was turned
+            try:
+                image = load_picture(record, size, whole)
+            except Exception:
+                image = None
+            self._ready.put((ticket, spot, image, done))
+        self._pool.submit(work)
+
+    def _collect(self) -> None:
+        try:
+            while True:
+                ticket, spot, image, done = self._ready.get_nowait()
+                if image is not None:
+                    self._cache[spot] = image
+                    while len(self._cache) > 400:
+                        self._cache.popitem(last=False)
+                if ticket in self._asked:
+                    self._asked.discard(ticket)
+                    done(image)
+        except queue.Empty:
+            pass
+        if self._asked:
+            self._parent.after(30, self._collect)
+
+
+class _Card:
+    """One tile on the page. Reused from page to page."""
+
+    def __init__(self, tab: CheckTab):
+        from PIL import Image
+        self.tab, self.tile = tab, None
+        ctk, theme = tab._ctk, tab._theme
+        width, height = tab.PICTURE
+        self.frame = ctk.CTkFrame(tab._area, fg_color=theme["surface"], bg_color=theme["bg"],
+                                  corner_radius=8)
+        self.blank = ctk.CTkImage(Image.new("RGBA", (1, 1)), size=tab.PICTURE)
+        self.image = ctk.CTkLabel(self.frame, text="", image=self.blank, width=width, height=height,
+                                  text_color=theme["dim"], cursor="hand2")
+        self.image.pack(padx=4, pady=(4, 2))
+        self.image.bind("<Button-1>", lambda e: tab.open_whole(self.tile))
+        self.name = ctk.CTkLabel(self.frame, text="", height=20, text_color=theme["text"],
+                                 font=ctk.CTkFont(size=13, weight="bold"), wraplength=width - 4)
+        self.name.pack()
+        self.note = ctk.CTkLabel(self.frame, text="", height=16, text_color=theme["dim"],
+                                 font=ctk.CTkFont(size=11), wraplength=width - 4)
+        self.note.pack()
+        row = ctk.CTkFrame(self.frame, fg_color="transparent")
+        row.pack(pady=(3, 7))
+        self.right = tab.button(row, "Right", lambda: tab.right(self.tile), main=True, width=100)
+        self.right.pack(side="left", padx=3)
+        self.fix = tab.button(row, "Fix", lambda: tab.open_fix(self.tile), width=100)
+        self.fix.pack(side="left", padx=3)
+
+    def place(self, row: int, column: int) -> None:
+        self.frame.grid(row=row, column=column, padx=5, pady=5, sticky="n")
+
+    def enable(self, on: bool) -> None:
+        for b in (self.right, self.fix):
+            b.configure(state="normal" if on else "disabled")
+
+    def put(self, tile: Optional[Tile]) -> None:
+        self.tile = tile
+        if tile is None:
+            self.frame.grid_forget()
+            return
+        name, note = caption(tile)
+        self.name.configure(text=name)
+        self.note.configure(text=note)
+        self.image.configure(image=self.blank, text="")
+        self.enable(not self.tab._busy)
+        size = tuple(int(v * 1.5) for v in self.tab.PICTURE)  # stays sharp on scaled displays
+
+        def done(image, asked_for=tile):
+            if self.tile is not asked_for:
+                return
+            if image is None:
+                self.image.configure(text="No picture")
+                return
+            fit = min(self.tab.PICTURE[0] / image.width, self.tab.PICTURE[1] / image.height)
+            self.image.configure(image=self.tab._ctk.CTkImage(
+                image, size=(max(1, int(image.width * fit)), max(1, int(image.height * fit)))))
+        self.tab.picture(tile.first, size, False, done)
+
+
+def _window(tab: CheckTab, title: str, size: tuple[int, int], over):
+    """A window centred over another one."""
+    win = tab._ctk.CTkToplevel(over)
+    win.title(title)
+    win.configure(fg_color=tab._theme["bg"])
+    over.update_idletasks()
+    scale = tab._ctk.ScalingTracker.get_window_scaling(win) or 1.0
+    width, height = min(size[0], int(win.winfo_screenwidth() / scale) - 40), \
+        min(size[1], int(win.winfo_screenheight() / scale) - 100)
+    x = over.winfo_rootx() + (over.winfo_width() - int(width * scale)) // 2
+    y = max(0, over.winfo_rooty() + (over.winfo_height() - int(height * scale)) // 2 - 20)
+    win.geometry(f"{width}x{height}+{max(0, x)}+{y}")
+    win.transient(over)
+    return win
+
+
+class _FixWindow:
+    """Search for a name, pick one or more, save."""
+
+    def __init__(self, tab: CheckTab, tile: Tile, records: list[Record], over):
+        import tkinter as tk
+        self.tab, self.tile, self.records = tab, tile, records
+        self.names: list[str] = []
+        self.offered: list[str] = []
+        ctk, theme = tab._ctk, tab._theme
+        self.win = _window(tab, "What is it?", (420, 470), over)
+        body = ctk.CTkFrame(self.win, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=16, pady=14)
+        many = f"these {len(records)} photos" if len(records) > 1 else "this file"
+        ctk.CTkLabel(body, text=f"What is in {many}?", text_color=theme["text"], anchor="w",
+                     font=ctk.CTkFont(size=14, weight="bold")).pack(fill="x")
+        self.text = ctk.StringVar()
+        self.entry = ctk.CTkEntry(body, textvariable=self.text, height=32, fg_color=theme["input"],
+                                  border_color=theme["border"], text_color=theme["text"])
+        self.entry.pack(fill="x", pady=(8, 6))
+        dark = 1 if ctk.get_appearance_mode() == "Dark" else 0
+        holder = ctk.CTkFrame(body, fg_color=theme["input"], corner_radius=6)
+        # Packed from the bottom first, so the buttons are never pushed out of a small window.
+        buttons = ctk.CTkFrame(body, fg_color="transparent")
+        buttons.pack(side="bottom", fill="x", pady=(8, 0))
+        self.save_btn = tab.button(buttons, "Save", self.save, main=True, width=90)
+        self.save_btn.pack(side="right")
+        tab.button(buttons, "Nothing there", lambda: self.finish([BLANK]), width=110).pack(side="left")
+        tab.button(buttons, "Not sure", lambda: self.finish([REVIEW]), width=90).pack(side="left", padx=6)
+        self.chosen = ctk.CTkFrame(body, fg_color="transparent", height=30)
+        self.chosen.pack(side="bottom", fill="x")
+        self.hint = ctk.CTkLabel(body, text="", text_color=theme["dim"], anchor="w", justify="left", wraplength=380,
+                                 font=ctk.CTkFont(size=11))
+        self.hint.pack(side="bottom", fill="x", pady=(6, 2))
+        holder.pack(fill="both", expand=True)
+        self.list = tk.Listbox(holder, activestyle="none", relief="flat", bd=0, highlightthickness=0,
+                               font=("Segoe UI", 11), exportselection=False,
+                               bg=theme["input"][dark], fg=theme["text"][dark],
+                               selectbackground=theme["tab_selected"][dark], selectforeground=theme["text"][dark])
+        bar = ctk.CTkScrollbar(holder, command=self.list.yview)
+        self.list.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y", padx=2, pady=4)
+        self.list.pack(fill="both", expand=True, padx=8, pady=6)
+        self.text.trace_add("write", lambda *_: self.offer())
+        self.list.bind("<ButtonRelease-1>", lambda e: self.pick())
+        self.entry.bind("<Return>", lambda e: self.enter())
+        self.entry.bind("<Down>", lambda e: self.step(1))
+        self.entry.bind("<Up>", lambda e: self.step(-1))
+        self.win.bind("<Escape>", lambda e: self.close())
+        self.offer()
+        self.draw_chosen()
+        self.win.after(120, self.take_focus)  # CustomTkinter raises its own window first
+
+    def take_focus(self) -> None:
+        if self.win.winfo_exists():
+            self.win.lift()
+            self.win.grab_set()
+            self.entry.focus_set()
+
+    def close(self) -> None:
+        self.win.grab_release()
+        self.win.destroy()
+
+    def offer(self) -> None:
+        typed = self.text.get().strip()
+        self.offered = suggestions(typed, self.tab.used_names(), self.tab._known)
+        self.list.delete(0, "end")
+        for name in self.offered:
+            self.list.insert("end", name)
+        if typed and typed.lower() not in (n.lower() for n in self.offered):
+            self.offered.append(typed)
+            self.list.insert("end", f'Use "{typed}"')
+        if self.offered and typed:
+            self.list.selection_set(0)
+
+    def step(self, by: int) -> str:
+        now = self.list.curselection()
+        n = max(0, min(self.list.size() - 1, now[0] + by if now else 0))
+        self.list.selection_clear(0, "end")
+        self.list.selection_set(n)
+        self.list.see(n)
+        return "break"
+
+    def enter(self) -> None:
+        if self.text.get().strip():
+            self.pick()
+        elif self.names:
+            self.save()
+
+    def pick(self) -> bool:
+        now = self.list.curselection()
+        if not now:
+            return False
+        try:
+            name = check_name(self.offered[now[0]])
+            name = tidy(name) if name.islower() else name
+        except ValueError as e:
+            self.hint.configure(text=str(e), text_color=self.tab._theme["error"])
+            return False
+        if name.lower() in (BLANK.lower(), REVIEW.lower()):
+            self.finish([name.title()])
+            return True
+        if name.lower() not in (n.lower() for n in self.names):
+            self.names.append(name)
+        self.text.set("")
+        self.draw_chosen()
+        self.entry.focus_set()
+        return True
+
+    def draw_chosen(self) -> None:
+        theme = self.tab._theme
+        for child in self.chosen.winfo_children():
+            child.destroy()
+        for name in self.names:
+            self.tab.button(self.chosen, f"{name}  ✕", lambda n=name: self.drop(n), width=20).pack(side="left", padx=2)
+        self.hint.configure(text_color=theme["dim"], text=(
+            "Pick another if there is more than one animal, or save." if len(self.names) == 1 else
+            f"The file goes in {self.names[0]}. All the names go in its filename." if self.names else
+            "Type to search, then pick a name."))
+        if self.names:
+            self.save_btn.configure(state="normal", fg_color=theme["accent"], text_color_disabled=theme["on_accent"])
+        else:
+            self.save_btn.configure(state="disabled", fg_color=theme["border"], text_color_disabled=theme["dim"])
+
+    def drop(self, name: str) -> None:
+        self.names.remove(name)
+        self.draw_chosen()
+
+    def save(self) -> None:
+        if self.text.get().strip() and not self.pick():
+            return  # a typed name that is not allowed must not be ignored quietly
+        if self.names and self.win.winfo_exists():
+            self.finish(self.names)
+
+    def finish(self, names: list[str]) -> None:
+        self.close()
+        self.tab._close_window()
+        self.tab.fix(self.tile, list(names), self.records)
+
+
+class _Whole:
+    """The whole photo, and for a burst each photo with a tick to leave it out."""
+
+    def __init__(self, tab: CheckTab, tile: Tile):
+        self.tab, self.tile, self.at = tab, tile, 0
+        ctk, theme = tab._ctk, tab._theme
+        self.ticks = [ctk.BooleanVar(value=True) for _ in tile.records]
+        self.win = _window(tab, " + ".join(tile.first.names[:3]), (980, 720), tab._parent.winfo_toplevel())
+        self.win.protocol("WM_DELETE_WINDOW", tab._close_window)
+        self.win.bind("<Escape>", lambda e: tab._close_window())
+        row = ctk.CTkFrame(self.win, fg_color="transparent")
+        row.pack(side="bottom", fill="x", padx=14, pady=(4, 12))
+        self.info = ctk.CTkLabel(self.win, text="", text_color=theme["dim"], font=ctk.CTkFont(size=12))
+        self.info.pack(side="bottom", pady=(2, 2))
+        self.image = ctk.CTkLabel(self.win, text="Loading…", text_color=theme["dim"])
+        self.image.pack(fill="both", expand=True, padx=10, pady=(10, 0))
+        if len(tile.records) > 1:
+            tab.button(row, "◀", lambda: self.step(-1), width=36).pack(side="left")
+            tab.button(row, "▶", lambda: self.step(1), width=36).pack(side="left", padx=4)
+            self.tick = ctk.CTkCheckBox(row, text="Include this photo", variable=self.ticks[0],
+                                        text_color=theme["text"], fg_color=theme["accent"], command=self.count)
+            self.tick.pack(side="left", padx=10)
+            self.win.bind("<Left>", lambda e: self.step(-1))
+            self.win.bind("<Right>", lambda e: self.step(1))
+        self.play = tab.button(row, "Play video", self.open_video, width=100)
+        self.fix = tab.button(row, "Fix", lambda: tab.open_fix(tile, self.chosen(), self.win), width=100)
+        self.fix.pack(side="right", padx=(6, 0))
+        self.right = tab.button(row, "Right", self.on_right, main=True, width=100)
+        self.right.pack(side="right")
+        self.count()
+        self.draw()
+        self.win.after(150, lambda: self.win.winfo_exists() and (self.win.lift(), self.win.focus_set()))
+
+    def chosen(self) -> list[Record]:
+        return [r for r, t in zip(self.tile.records, self.ticks) if t.get()]
+
+    def count(self) -> None:
+        state = "normal" if self.chosen() and not self.tab._busy else "disabled"
+        self.fix.configure(state=state)
+        self.right.configure(state=state)
+
+    def on_right(self) -> None:
+        chosen = self.chosen()
+        self.tab._close_window()
+        self.tab.right(self.tile, chosen)
+
+    def step(self, by: int) -> None:
+        self.at = (self.at + by) % len(self.tile.records)
+        self.draw()
+
+    def draw(self) -> None:
+        r = self.tile.records[self.at]
+        if len(self.tile.records) > 1:
+            self.tick.configure(variable=self.ticks[self.at])
+        w = r.when
+        place = f"{self.at + 1} of {len(self.tile.records)} · " if len(self.tile.records) > 1 else ""
+        self.info.configure(text=f"{place}{w[:4]}-{w[4:6]}-{w[6:8]} {w[9:11]}:{w[11:13]}:{w[13:15]} · {r.picture.name}")
+        if r.picture.suffix.lower() in _VIDEO:
+            self.play.pack(side="left", padx=4)
+        else:
+            self.play.pack_forget()
+        room = (940, 600)
+
+        def done(image, asked_for=self.at):
+            if asked_for != self.at or not self.win.winfo_exists():
+                return
+            if image is None:
+                self.image.configure(text="This file cannot be shown.")
+                return
+            fit = min(room[0] / image.width, room[1] / image.height, 1.0)
+            self.shown = self.tab._ctk.CTkImage(image, size=(int(image.width * fit), int(image.height * fit)))
+            self.image.configure(image=self.shown, text="")
+        self.tab.picture(r, (1410, 900), True, done)
+
+    def open_video(self) -> None:
+        path = self.tile.records[self.at].picture
+        try:
+            if sys.platform == "win32":
+                os.startfile(path)
+            else:
+                import subprocess
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
+        except OSError as e:
+            self.info.configure(text=f"The video could not be opened: {e.strerror or e}")
+
+    def close(self) -> None:
+        if self.win.winfo_exists():
+            self.win.destroy()

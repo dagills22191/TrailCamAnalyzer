@@ -1,6 +1,6 @@
 # TrailCam Sorter — Wiki
 
-> Version 1.5.0 · Python app + Windows installer
+> Version 1.6.0 · Python app + Windows installer
 
 ---
 
@@ -65,9 +65,16 @@ Each file is named from its own time: the `YYYYMMDD_HHMMSS` filename, else the E
 
 A photo with several species gets one copy, filed under the least common one, with every name in the filename. Vague results go to `Bird`, `Squirrel`, `Mammal` or `Other Animal`.
 
+- **People:** when a person is clearly visible (80% or more), the order is birds at 90% or more, then `Domestic Dog`, `Human`, other animals. A "wild animal" beside a person is nearly always their dog.
+- **Turkeys:** when SpeciesNet is at least 60% sure of a wild turkey, that beats the bird model, and other birds in the same photo need 90%.
+- **Bursts:** photos from one camera within 5 seconds of each other, and 15 seconds in all, are compared. Mammals that look alike (cats, dogs, bears, raccoons and similar) take the name with the most evidence, and `Mammal` or unsure photos take the burst's one named mammal. Birds and people are never changed this way.
+- **Empty scenes:** a parked vehicle or distant shelter in a scene the model calls blank no longer sends the file to `Review`.
+
 ### Saved results
 
 Results are stored per file, by content, in `%LOCALAPPDATA%\TrailCamSorter\results.db`. Sorting the same files again, or with a different confidence or region, needs no new identification. Deleting that file is safe.
+
+Fixes made in the Check tab are kept separately, in `fixes.db` in the same folder. Keep that file. If it cannot be read, a sort stops before touching anything.
 
 **When names improve:** if a later run gives a file a better name, the app moves its own earlier copy to the new folder instead of making a second one. It never moves a named file back to a vague folder, and it leaves files you moved or renamed yourself where they are.
 
@@ -162,6 +169,11 @@ python trailcam_sorter.py   # from source
 
 - **Log** — streaming output during a run; shows model load, download progress, inference progress, and any errors
 - **Preview** — a recent photo with an animal in it, updated as the run goes
+- **Check** — the last sort as pictures, doubtful ones first: photos renamed to match their burst, species with 5 files or fewer, names under 60%, then `Review`. Click a picture to see all of it
+  - **Right** keeps the name and remembers it
+  - **Fix** lets you search for or type one or more names, or choose **Nothing there** or **Not sure**. The first name is the folder
+  - **Undo last fix** steps back through everything since the app was opened
+  - Only sorted copies move. Originals on the card are never touched
 - **Summary** — appears after a run completes with species counts and timing
 
 ### Cancel behavior
@@ -389,7 +401,7 @@ Every non-dry run writes `_sort_report.json` to the output folder:
 ```json
 {
   "generated": "2026-12-26T16:39:01",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "total_files_sorted": 471,
   "summary": {
     "files_scanned": 471, "photos": 350, "videos": 121,
@@ -406,7 +418,9 @@ Every non-dry run writes `_sort_report.json` to the output folder:
       "animals": [ { "name": "White-Tailed Deer", "confidence": 0.992 } ],
       "result": "ok",
       "action": "copy",
-      "output": "White-Tailed Deer/2024-06-15_08-30-12_White-Tailed Deer.jpg"
+      "output": "White-Tailed Deer/2024-06-15_08-30-12_White-Tailed Deer.jpg",
+      "name_from_burst": false,
+      "fixed_by_user": null
     }
   ]
 }
@@ -450,6 +464,9 @@ Tests live in `tests/` and cover:
 | `tc_identify.py` | Runs the models over photos and videos |
 | `tc_birds.py` | Bird lists and the BioCLIP 2 matcher |
 | `tc_labels.py` | Turns raw results into names and folders (no models needed) |
+| `tc_bursts.py` | Makes mammal photos from one burst agree |
+| `tc_fixes.py` | Saves, applies and undoes the user's fixes |
+| `tc_check.py` | The Check tab |
 | `tc_plan.py` | Decides what to copy, move or leave alone, then does it |
 | `tc_store.py` | Saved results |
 | `tools/` | Regenerates `data/birds.json` and `data/bird_text.npz` |
@@ -540,6 +557,5 @@ See [`PLAN_phased_improvements.md`](../PLAN_phased_improvements.md) for the full
 
 **Deferred (future):**
 - Module split (`trailcam_sorter.py` → `core/` + `ui/`) — deferred until contributors arrive
-- In-app Review workflow UI
 - Plugin classifier backend interface
 - Local dashboard with species trends and confidence distributions

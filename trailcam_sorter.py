@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import tc_bursts
+import tc_check
 import tc_fixes
 import tc_labels
 import tc_plan
@@ -55,7 +56,7 @@ import tc_store
 # Constants
 # ---------------------------------------------------------------------------
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 # Amber accent used to signal a pending cancel (progress bar + status text).
 # Status accents, as (light, dark) so they re-theme with appearance mode.
@@ -836,6 +837,7 @@ class RunResult:
     originals_left: int = 0
     notices: list[str] = field(default_factory=list)
     records: list = field(default_factory=list, repr=False)  # tc_fixes.Record, for the Check tab
+    known_names: list[str] = field(default_factory=list, repr=False)  # animals that live here, to offer in a fix
     report_path: Optional[Path] = None
     csv_report_path: Optional[Path] = None
 
@@ -997,7 +999,23 @@ def make_combiner(rules, country: Optional[str], region: Optional[str]) -> Calla
             geofence_fn=geofence_animal_classification, roll_up_fn=roll_up_labels_to_first_matching_level,
         )
         return str(getattr(label, "value", label)), float(score)
+    combine.rules = rules
     return combine
+
+
+def names_that_live_here(combine, country: Optional[str], region: Optional[str]) -> list[str]:
+    """Names to offer when the user fixes one: the area's birds, and other animals SpeciesNet allows here."""
+    from tc_birds import birds_of, common_names
+    names = set(birds_of(country, region))
+    rules = getattr(combine, "rules", None)
+    for label in rules.taxonomy_map.values() if rules else ():
+        if ";aves;" in label:
+            continue
+        label, _ = combine([label], [1.0], [{"label": "animal", "conf": 0.9, "category": "1"}])
+        animal = tc_labels.animal_from_label(label, 1.0, country, region, common_names())
+        if animal and animal.level in (tc_labels.SPECIES, tc_labels.DOMESTIC):
+            names.add(animal.name)
+    return sorted(names | {"Human", "Vehicle", tc_labels.BIRD, tc_labels.SQUIRREL, tc_labels.MAMMAL, tc_labels.OTHER})
 
 
 def run_sort(
@@ -1151,7 +1169,7 @@ def run_sort(
         birds_named=sum(1 for j in jobs if any(a.cls == "aves" and a.level == tc_labels.SPECIES for a in j.animals)),
         results_reused=reused, burst_photos_left_out=left_out, unreadable=unreadable + failed, notices=notices,
         damaged=sum(1 for _, _, key in files if raws[key]["error"]), originals_left=sum(a.original_left for a in plan),
-        records=records,
+        records=records, known_names=names_that_live_here(combine, country, region),
     )
 
     # 4. Reports
@@ -1205,7 +1223,7 @@ def _records(plan, jobs, files, answers, bursts, raws, store, source, dest_root,
             suggested=list(action.names), status=job.status, paths=paths,
             score=next((a.score for a in job.animals if a.name == names[0]), 0.0),
             is_original=not move and bool(paths) and source in paths[0].parents,
-            renamed=how == tc_bursts.ANOTHER, burst=burst_of.get(i), fixed=job.fixed is not None,
+            renamed=how == tc_bursts.ANOTHER, by_burst=bool(how), burst=burst_of.get(i), fixed=job.fixed is not None,
             at=frames[frame].get("at") if frame < len(frames) else None, box=box))
     return records
 
@@ -1399,7 +1417,9 @@ class TrailCamGUI:
 
         self.root = ctk.CTk()
         self.root.title(f"TrailCam Sorter v{__version__}")
-        self.root.geometry("820x720")
+        # Tall enough for two rows of pictures in the Check tab, when the screen allows it.
+        scale = ctk.ScalingTracker.get_window_scaling(self.root) or 1.0
+        self.root.geometry(f"820x{max(500, min(840, int(self.root.winfo_screenheight() / scale) - 90))}")
         self.root.resizable(True, True)
         self.root.minsize(680, 500)
         self.root.configure(fg_color=THEME["bg"])
@@ -1515,11 +1535,13 @@ class TrailCamGUI:
         self.tabs.add("Setup")
         self.tabs.add("Log")
         self.tabs.add("Preview")
+        self.tabs.add("Check")
+        self._check_tab_name = "Check"
         # Equal-width tabs: fix the segmented button's total width and turn off
-        # dynamic resizing so its three weight-1 columns split evenly instead of
+        # dynamic resizing so its four weight-1 columns split evenly instead of
         # sizing to each label's length.
         self.tabs._segmented_button.configure(
-            dynamic_resizing=False, width=330, height=32
+            dynamic_resizing=False, width=460, height=32
         )
         # Setup content scrolls so advanced mode can never overflow its tab.
         setup_tab = ctk.CTkScrollableFrame(self.tabs.tab("Setup"), fg_color="transparent")
@@ -1907,6 +1929,23 @@ class TrailCamGUI:
         # or the tab being shown for the first time).
         preview_tab.bind("<Configure>", self._on_preview_tab_resized, add="+")
 
+        # ── Check tab (results as pictures, with fixes) ──────────────────
+        results = tc_store.default_path()
+        quiet = logging.getLogger("trailcam_check")
+        fixer = tc_fixes.Fixer(lambda: tc_fixes.Fixes(tc_fixes.fixes_path(results)),
+                               lambda: tc_store.Store(results, model_id(), quiet))
+        self.check = tc_check.CheckTab(self.tabs.tab("Check"), ctk, THEME, fixer, self._on_check_count)
+
+    def _on_check_count(self, count: int):
+        """Show on the tab itself how many files need a look."""
+        name = f"Check ({count:,})" if count else "Check"
+        if name != self._check_tab_name:
+            current = self.tabs.get() == self._check_tab_name
+            self.tabs.rename(self._check_tab_name, name)
+            self._check_tab_name = name
+            if current:
+                self.tabs.set(name)
+
     def _on_toggle_theme(self):
         """Flip light/dark live and persist the choice. Safe mid-run — it is a
         pure re-color (CTk re-resolves tuple colors), no rebuild or thread work."""
@@ -2042,6 +2081,12 @@ class TrailCamGUI:
                     self.close_btn.configure(state="normal")
                     self._running = False
                     self._render_summary(value)
+                    self.check.set_busy(False)
+                    done = self._pending_result if value == "ok" else None
+                    if done is not None:
+                        self.check.show(done.records, done.known_names)
+                    else:
+                        self.check.clear("The last sort did not finish. Sort again to check the results here.")
                     return
         except queue.Empty:
             pass
@@ -2303,6 +2348,7 @@ class TrailCamGUI:
         self.preview_meta_label.configure(text="")
         self.tabs.set("Log")  # streaming log covers model load + first batch
         self._running = True
+        self.check.set_busy(True)
         self.root.after(100, self._poll)
 
         log = logging.getLogger("trailcam_gui")
