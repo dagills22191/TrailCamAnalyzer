@@ -9,7 +9,10 @@ Newest first. Each entry cites its commits; `git log` is the full backstop.
 - Of 100 random files moved from `Review` to `Blank`, none showed an animal; at least 2 showed a person far away.
 - With 33,635 files loaded, the tab opens in about 1.9 s. Sorting them again from saved results takes about 2 minutes, nearly all of it reading the files.
 - Two independent reviews found 13 or so problems with fixes and undo (a waiting move surviving an undo, a second window, an unplugged drive, copies the user had filed). Fixed, each with a test that failed before.
-- Thresholds were chosen on the same photos they were measured on. **Still to do before release:** a card the rules have not seen, and a sort with each installed version.
+- **Fair test on 5,883 files the rules had never seen**, labeled blind and compared with 1.5.0: 167 filed differently. Of 48 sampled that moved to `Blank`, all 48 were empty. Of the 42 others clear enough to judge, 1.6 was right on 36 and wrong on 6 (3 squirrels given the wrong species, 3 with no animal visible); 1.5.0 was right on 13, vague on 27, wrong on 2.
+- **Known limit:** `Review` fell only from 998 to 878 there. About 800 of those are one camera, mostly the same log in snow, boxed as an animal every time. Idea for 1.7: treat a box that never moves, in scenes the model calls blank, as scenery.
+- Both packaged apps sorted real folders (471 and 232 files) with every file intact and the same folders as the source code, apart from one video.
+- **Still to do before release:** Tim tries the Check tab.
 
 ## 2026-12-26 — 1.5.0 (released)
 
