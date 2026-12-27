@@ -17,6 +17,7 @@ from tc_labels import BLANK, REVIEW, tidy
 RARE = 5       # a folder this small in one sort is worth a look
 UNSURE = 0.60  # so is a name less certain than this
 PAGE = 60      # tiles on screen at once
+MOST_ZOOM = 12
 NEEDS = "Needs a look"
 _VIDEO = {".mp4", ".avi", ".mov"}
 
@@ -128,8 +129,55 @@ def crop_area(width: int, height: int, box: Optional[list[float]], shape: float)
     return int(left), int(top), max(int(left + wide), int(left) + 1), max(int(top + tall), int(top) + 1)
 
 
-def load_picture(record: Record, size: tuple[int, int], whole: bool = False):
-    """A photo, or the video frame where the animal was found, at most size pixels."""
+class View:
+    """Which part of a photo a window shows. Places in the photo run from 0 to 1."""
+
+    def __init__(self, centre: tuple[float, float] = (0.5, 0.5)):
+        self.zoom, self.centre = 1.0, centre
+
+    def layout(self, photo: tuple[int, int], room: tuple[int, int]):
+        """The part shown (left, top, right, bottom), and where it is drawn (x, y, width, height)."""
+        fit = min(room[0] / photo[0], room[1] / photo[1]) * self.zoom
+        part, drawn = [], []
+        for size, space, middle in zip(photo, room, self.centre):
+            full = size * fit
+            shown = min(full, space)
+            share = shown / full
+            start = min(max(middle - share / 2, 0.0), 1.0 - share)
+            part.append((start, start + share))
+            drawn.append((round((space - shown) / 2), max(1, round(shown))))
+        (left, right), (top, bottom) = part
+        return (left, top, right, bottom), (drawn[0][0], drawn[1][0], drawn[0][1], drawn[1][1])
+
+    def zoom_by(self, times: float, photo: tuple[int, int], room: tuple[int, int],
+                at: Optional[tuple[int, int]] = None) -> None:
+        """Zoom, keeping what is under the pointer where it is. Without a pointer, around the centre."""
+        zoom = min(max(self.zoom * times, 1.0), MOST_ZOOM)
+        if at is not None:
+            part, drawn = self.layout(photo, room)
+            fit = min(room[0] / photo[0], room[1] / photo[1])
+            spot = [min(max(part[i] + (at[i] - drawn[i]) / (photo[i] * fit * self.zoom), 0.0), 1.0) for i in (0, 1)]
+            self.centre = tuple(spot[i] + (room[i] / 2 - at[i]) / (photo[i] * fit * zoom) for i in (0, 1))
+        self.zoom = zoom
+        if at is not None:
+            self._settle(photo, room)
+
+    def move(self, by: tuple[int, int], photo: tuple[int, int], room: tuple[int, int]) -> None:
+        """Drag the photo by this many pixels."""
+        if self.zoom <= 1.0:
+            return
+        self._settle(photo, room)
+        fit = min(room[0] / photo[0], room[1] / photo[1]) * self.zoom
+        self.centre = tuple(self.centre[i] - by[i] / (photo[i] * fit) for i in (0, 1))
+        self._settle(photo, room)
+
+    def _settle(self, photo, room) -> None:
+        left, top, right, bottom = self.layout(photo, room)[0]
+        self.centre = (left + right) / 2, (top + bottom) / 2
+
+
+def load_picture(record: Record, size: Optional[tuple[int, int]], whole: bool = False):
+    """A photo, or the video frame where the animal was found, at most size pixels (None for all of them)."""
     from PIL import Image, ImageOps
     path = record.picture
     if path.suffix.lower() in _VIDEO:
@@ -141,9 +189,11 @@ def load_picture(record: Record, size: tuple[int, int], whole: bool = False):
     else:
         # From memory, because Windows cannot move a file that is still open.
         with Image.open(io.BytesIO(path.read_bytes())) as opened:
-            if whole or record.box is None:
+            if size and (whole or record.box is None):
                 opened.draft("RGB", size)  # reads a large photo at a fraction of its size
             image = ImageOps.exif_transpose(opened).convert("RGB")
+    if size is None:
+        return image
     if not whole:
         image = image.crop(crop_area(image.width, image.height, record.box, size[0] / size[1]))
     fit = min(size[0] / image.width, size[1] / image.height)
@@ -333,6 +383,9 @@ class CheckTab:
         if not self._busy:
             self._after(tile, self._fixer.right(records or tile.records))
 
+    def nothing(self, tile: Tile, records: Optional[list[Record]] = None) -> None:
+        self.fix(tile, [BLANK], records)
+
     def fix(self, tile: Tile, names: list[str], records: Optional[list[Record]] = None) -> None:
         if not self._busy:
             self._after(tile, self._fixer.fix(records or tile.records, names))
@@ -380,7 +433,7 @@ class CheckTab:
 
     # ---- pictures in the background
 
-    def picture(self, record: Record, size: tuple[int, int], whole: bool, done: Callable) -> None:
+    def picture(self, record: Record, size: Optional[tuple[int, int]], whole: bool, done: Callable) -> None:
         """Call done(image or None) on this thread, now or once it is loaded."""
         spot = (str(record.source), size, whole)
         if spot in self._cache:
@@ -407,7 +460,7 @@ class CheckTab:
         try:
             while True:
                 ticket, spot, image, done = self._ready.get_nowait()
-                if image is not None:
+                if image is not None and spot[1]:  # a full-size photo is too big to keep
                     self._cache[spot] = image
                     while len(self._cache) > 400:
                         self._cache.popitem(last=False)
@@ -443,16 +496,18 @@ class _Card:
         self.note.pack()
         row = ctk.CTkFrame(self.frame, fg_color="transparent")
         row.pack(pady=(3, 7))
-        self.right = tab.button(row, "Right", lambda: tab.right(self.tile), main=True, width=100)
+        self.right = tab.button(row, "Right", lambda: tab.right(self.tile), main=True, width=62)
         self.right.pack(side="left", padx=3)
-        self.fix = tab.button(row, "Fix", lambda: tab.open_fix(self.tile), width=100)
+        self.fix = tab.button(row, "Fix", lambda: tab.open_fix(self.tile), width=50)
         self.fix.pack(side="left", padx=3)
+        self.nothing = tab.button(row, "Nothing there", lambda: tab.nothing(self.tile), width=100)
+        self.nothing.pack(side="left", padx=3)
 
     def place(self, row: int, column: int) -> None:
         self.frame.grid(row=row, column=column, padx=5, pady=5, sticky="n")
 
     def enable(self, on: bool) -> None:
-        for b in (self.right, self.fix):
+        for b in (self.right, self.fix, self.nothing):
             b.configure(state="normal" if on else "disabled")
 
     def put(self, tile: Optional[Tile]) -> None:
@@ -638,9 +693,10 @@ class _FixWindow:
 
 
 class _Whole:
-    """The whole photo, and for a burst each photo with a tick to leave it out."""
+    """The whole photo, to zoom into, and for a burst each photo with a tick to leave it out."""
 
     def __init__(self, tab: CheckTab, tile: Tile):
+        import tkinter as tk
         self.tab, self.tile, self.at = tab, tile, 0
         ctk, theme = tab._ctk, tab._theme
         self.ticks = [ctk.BooleanVar(value=True) for _ in tile.records]
@@ -651,8 +707,24 @@ class _Whole:
         row.pack(side="bottom", fill="x", padx=14, pady=(4, 12))
         self.info = ctk.CTkLabel(self.win, text="", text_color=theme["dim"], font=ctk.CTkFont(size=12))
         self.info.pack(side="bottom", pady=(2, 2))
-        self.image = ctk.CTkLabel(self.win, text="Loading…", text_color=theme["dim"])
-        self.image.pack(fill="both", expand=True, padx=10, pady=(10, 0))
+        dark = 1 if ctk.get_appearance_mode() == "Dark" else 0
+        self.dim = theme["dim"][dark]
+        self.canvas = tk.Canvas(self.win, bg=theme["bg"][dark], highlightthickness=0, bd=0)
+        self.canvas.pack(fill="both", expand=True, padx=10, pady=(10, 0))
+        self.photo = self.drag = self.drawing = None
+        self.note, self.sharp, self.view = "", False, View()
+        self.canvas.bind("<Configure>", lambda e: self.redraw())
+        self.canvas.bind("<MouseWheel>", lambda e: self.zoom(1.25 if e.delta > 0 else 0.8, (e.x, e.y)))
+        self.canvas.bind("<Button-4>", lambda e: self.zoom(1.25, (e.x, e.y)))
+        self.canvas.bind("<Button-5>", lambda e: self.zoom(0.8, (e.x, e.y)))
+        self.canvas.bind("<ButtonPress-1>", lambda e: setattr(self, "drag", (e.x, e.y)))
+        self.canvas.bind("<B1-Motion>", self.on_drag)
+        self.canvas.bind("<Double-Button-1>", lambda e: self.zoom(3, (e.x, e.y)) if self.view.zoom == 1 else self.fit())
+        for key in ("<plus>", "<equal>", "<KP_Add>"):
+            self.win.bind(key, lambda e: self.zoom(1.5))
+        for key in ("<minus>", "<KP_Subtract>"):
+            self.win.bind(key, lambda e: self.zoom(1 / 1.5))
+        self.win.bind("0", lambda e: self.fit())
         if len(tile.records) > 1:
             tab.button(row, "◀", lambda: self.step(-1), width=36).pack(side="left")
             tab.button(row, "▶", lambda: self.step(1), width=36).pack(side="left", padx=4)
@@ -661,7 +733,15 @@ class _Whole:
             self.tick.pack(side="left", padx=10)
             self.win.bind("<Left>", lambda e: self.step(-1))
             self.win.bind("<Right>", lambda e: self.step(1))
+        self.out = tab.button(row, "−", lambda: self.zoom(1 / 1.5), width=36)
+        self.out.pack(side="left")
+        self.whole = tab.button(row, "Whole photo", self.fit, width=96)
+        self.whole.pack(side="left", padx=4)
+        self.into = tab.button(row, "+", lambda: self.zoom(1.5), width=36)
+        self.into.pack(side="left", padx=(0, 8))
         self.play = tab.button(row, "Play video", self.open_video, width=100)
+        self.nothing = tab.button(row, "Nothing there", self.on_nothing, width=110)
+        self.nothing.pack(side="right", padx=(6, 0))
         self.fix = tab.button(row, "Fix", lambda: tab.open_fix(tile, self.chosen(), self.win), width=100)
         self.fix.pack(side="right", padx=(6, 0))
         self.right = tab.button(row, "Right", self.on_right, main=True, width=100)
@@ -675,13 +755,18 @@ class _Whole:
 
     def count(self) -> None:
         state = "normal" if self.chosen() and not self.tab._busy else "disabled"
-        self.fix.configure(state=state)
-        self.right.configure(state=state)
+        for b in (self.fix, self.right, self.nothing):
+            b.configure(state=state)
 
     def on_right(self) -> None:
         chosen = self.chosen()
         self.tab._close_window()
         self.tab.right(self.tile, chosen)
+
+    def on_nothing(self) -> None:
+        chosen = self.chosen()
+        self.tab._close_window()
+        self.tab.nothing(self.tile, chosen)
 
     def step(self, by: int) -> None:
         self.at = (self.at + by) % len(self.tile.records)
@@ -693,23 +778,79 @@ class _Whole:
             self.tick.configure(variable=self.ticks[self.at])
         w = r.when
         place = f"{self.at + 1} of {len(self.tile.records)} · " if len(self.tile.records) > 1 else ""
-        self.info.configure(text=f"{place}{w[:4]}-{w[4:6]}-{w[6:8]} {w[9:11]}:{w[11:13]}:{w[13:15]} · {r.picture.name}")
+        self.info.configure(text=f"{place}{w[:4]}-{w[4:6]}-{w[6:8]} {w[9:11]}:{w[11:13]}:{w[13:15]} · {r.picture.name}"
+                                 " · scroll to zoom, drag to move")
         if r.picture.suffix.lower() in _VIDEO:
             self.play.pack(side="left", padx=4)
         else:
             self.play.pack_forget()
-        room = (940, 600)
+        x, y, width, height = r.box or (0, 0, 1, 1)
+        self.view = View((x + width / 2, y + height / 2))
+        self.photo, self.sharp, self.note = None, False, "Loading…"
+        self.redraw()
 
         def done(image, asked_for=self.at):
-            if asked_for != self.at or not self.win.winfo_exists():
+            if asked_for != self.at or not self.win.winfo_exists() or self.sharp:
                 return
-            if image is None:
-                self.image.configure(text="This file cannot be shown.")
-                return
-            fit = min(room[0] / image.width, room[1] / image.height, 1.0)
-            self.shown = self.tab._ctk.CTkImage(image, size=(int(image.width * fit), int(image.height * fit)))
-            self.image.configure(image=self.shown, text="")
+            self.photo, self.note = image, "This file cannot be shown."
+            self.redraw()
         self.tab.picture(r, (1410, 900), True, done)
+
+    # ---- zoom
+
+    def room(self) -> tuple[int, int]:
+        return max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())
+
+    def zoom(self, times: float, at: Optional[tuple[int, int]] = None) -> None:
+        if self.photo is not None:
+            self.view.zoom_by(times, self.photo.size, self.room(), at)
+            self.redraw()
+
+    def fit(self) -> None:
+        self.view.zoom = 1.0
+        self.redraw()
+
+    def on_drag(self, event) -> None:
+        if self.photo is not None and self.drag:
+            self.view.move((event.x - self.drag[0], event.y - self.drag[1]), self.photo.size, self.room())
+            self.redraw()
+        self.drag = event.x, event.y
+
+    def redraw(self) -> None:
+        """Once, however many wheel and mouse events are waiting."""
+        if self.drawing is None:
+            self.drawing = self.canvas.after_idle(self._paint)
+
+    def _paint(self) -> None:
+        from PIL import Image, ImageTk
+        self.drawing = None
+        self.canvas.delete("all")
+        room = self.room()
+        zoomed = self.view.zoom > 1.0
+        self.canvas.configure(cursor="fleur" if zoomed else "")
+        self.out.configure(state="normal" if zoomed else "disabled")
+        self.whole.configure(state="normal" if zoomed else "disabled")
+        self.into.configure(state="normal" if self.photo and self.view.zoom < MOST_ZOOM else "disabled")
+        if self.photo is None:
+            self.canvas.create_text(room[0] // 2, room[1] // 2, text=self.note, fill=self.dim, font=("Segoe UI", 11))
+            return
+        part, (x, y, width, height) = self.view.layout(self.photo.size, room)
+        box = tuple(p * self.photo.size[i % 2] for i, p in enumerate(part))
+        self.shown = ImageTk.PhotoImage(
+            self.photo.resize((width, height), Image.Resampling.BICUBIC, box=box), master=self.canvas)
+        self.canvas.create_image(x, y, image=self.shown, anchor="nw")
+        if not self.sharp and width > box[2] - box[0] + 1:
+            self._sharpen()
+
+    def _sharpen(self) -> None:
+        """Swap the quick small copy for every pixel of the photo."""
+        self.sharp = True  # asked for once
+
+        def done(image, asked_for=self.at, view=self.view):
+            if image is not None and self.view is view and self.win.winfo_exists():
+                self.photo = image
+                self.redraw()
+        self.tab.picture(self.tile.records[self.at], None, True, done)
 
     def open_video(self) -> None:
         path = self.tile.records[self.at].picture

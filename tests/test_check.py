@@ -81,3 +81,47 @@ def test_the_picture_stays_inside_the_photo_and_holds_the_animal(box):
     assert 0 <= left < right <= 1920 and 0 <= top < bottom <= 1080
     if box:
         assert left <= box[0] * 1920 + 1 and right >= (box[0] + box[2]) * 1920 - 1
+
+
+PHOTO, ROOM = (4000, 3000), (900, 600)
+
+
+def under(view, at):
+    part, drawn = view.layout(PHOTO, ROOM)
+    return tuple(part[i] + (at[i] - drawn[i]) / drawn[i + 2] * (part[i + 2] - part[i]) for i in (0, 1))
+
+
+def test_a_photo_opens_whole_and_in_the_middle():
+    assert c.View((0.9, 0.1)).layout(PHOTO, ROOM) == ((0, 0, 1, 1), (50, 0, 800, 600))
+
+
+@pytest.mark.parametrize("at", [(450, 300), (700, 420), (300, 200)])
+def test_zooming_keeps_what_is_under_the_pointer(at):
+    view = c.View()
+    view.zoom_by(3, PHOTO, ROOM, at)
+    before = under(view, at)
+    view.zoom_by(1.25, PHOTO, ROOM, at)
+    assert under(view, at) == pytest.approx(before, abs=0.002)
+
+
+def test_the_plus_button_heads_for_the_animal():
+    view = c.View((0.7, 0.4))
+    view.zoom_by(4, PHOTO, ROOM)
+    left, top, right, bottom = view.layout(PHOTO, ROOM)[0]
+    assert ((left + right) / 2, (top + bottom) / 2) == pytest.approx((0.7, 0.4))
+
+
+def test_zoom_and_drag_stop_at_the_edges():
+    view = c.View()
+    view.move((500, 500), PHOTO, ROOM)
+    assert view.layout(PHOTO, ROOM)[0] == (0, 0, 1, 1)
+    view.zoom_by(1000, PHOTO, ROOM, (0, 0))
+    assert view.zoom == c.MOST_ZOOM
+    for by in ((99999, 99999), (-99999, -99999)):
+        view.move(by, PHOTO, ROOM)
+        part = view.layout(PHOTO, ROOM)[0]
+        assert min(part) >= 0 and max(part) <= 1.000001
+    view.move((90, 0), PHOTO, ROOM)  # and it comes straight back, with no slack to drag through
+    assert view.layout(PHOTO, ROOM)[0][2] < 1
+    view.zoom_by(0.0001, PHOTO, ROOM, (10, 10))
+    assert view.layout(PHOTO, ROOM)[0] == (0, 0, 1, 1)

@@ -169,9 +169,10 @@ python trailcam_sorter.py   # from source
 
 - **Log** — streaming output during a run; shows model load, download progress, inference progress, and any errors
 - **Preview** — a recent photo with an animal in it, updated as the run goes
-- **Check** — the last sort as pictures, doubtful ones first: photos renamed to match their burst, species with 5 files or fewer, names under 60%, then `Review`. Click a picture to see all of it
+- **Check** — the last sort as pictures, doubtful ones first: photos renamed to match their burst, species with 5 files or fewer, names under 60%, then `Review`. Click a picture to see all of it, then scroll or use **−** and **+** to zoom, and drag to move around
   - **Right** keeps the name and remembers it
   - **Fix** lets you search for or type one or more names, or choose **Nothing there** or **Not sure**. The first name is the folder
+  - **Nothing there** moves it to `Blank`. For a burst, it moves every photo in it
   - **Undo last fix** steps back through everything since the app was opened
   - Only sorted copies move. Originals on the card are never touched, unless **Move** is on for the sort
 - **Summary** — appears after a run completes with species counts and timing
