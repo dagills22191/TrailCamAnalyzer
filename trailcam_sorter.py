@@ -38,12 +38,15 @@ import sys
 import threading
 import time
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
+import tc_bursts
+import tc_fixes
 import tc_labels
 import tc_plan
 import tc_store
@@ -261,28 +264,25 @@ def fit_preview_size(img_w: int, img_h: int, box_w: int, box_h: int) -> tuple[in
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _exif_time(exif) -> Optional[datetime]:
+    from PIL.ExifTags import TAGS
+    for tag_id, value in exif.items():
+        if TAGS.get(tag_id, str(tag_id)) in EXIF_DATETIME_TAGS and isinstance(value, str):
+            try:
+                return datetime.strptime(value.strip(), "%Y:%m:%d %H:%M:%S")
+            except ValueError:
+                continue
+    return None
+
+
 def read_exif_datetime(path: Path) -> Optional[datetime]:
     """Read image capture time from EXIF metadata, if present."""
     try:
         from PIL import Image
-        from PIL.ExifTags import TAGS
-
         with Image.open(path) as img:
-            exif = img.getexif()
-            if not exif:
-                return None
-
-            for tag_id, value in exif.items():
-                tag_name = TAGS.get(tag_id, str(tag_id))
-                if tag_name in EXIF_DATETIME_TAGS and isinstance(value, str):
-                    text = value.strip()
-                    try:
-                        return datetime.strptime(text, "%Y:%m:%d %H:%M:%S")
-                    except ValueError:
-                        continue
+            return _exif_time(img.getexif())
     except Exception:
         return None
-    return None
 
 
 def event_key_and_source_for_file(
@@ -835,6 +835,7 @@ class RunResult:
     damaged: int = 0
     originals_left: int = 0
     notices: list[str] = field(default_factory=list)
+    records: list = field(default_factory=list, repr=False)  # tc_fixes.Record, for the Check tab
     report_path: Optional[Path] = None
     csv_report_path: Optional[Path] = None
 
@@ -943,17 +944,24 @@ def write_species_csv(
 # Core processing (called by both GUI and CLI)
 # ---------------------------------------------------------------------------
 
-def read_camera(path: Path) -> tuple[str, str, str]:
-    """Which camera took a photo: its folder plus the make and model. One folder can hold several."""
+def read_moment(path: Path) -> tuple[tuple[str, str, str], Optional[datetime]]:
+    """Which camera took a photo, and when. One folder can hold several cameras' photos."""
     make = model = ""
+    when = None
     try:
         from PIL import Image
         with Image.open(path) as img:
             exif = img.getexif()
             make, model = str(exif.get(271, "")).strip(), str(exif.get(272, "")).strip()
+            when = _exif_time(exif)
     except Exception:
         pass
-    return str(path.parent), make, model
+    return (str(path.parent), make, model), when
+
+
+def read_camera(path: Path) -> tuple[str, str, str]:
+    """Which camera took a photo: its folder plus the make and model."""
+    return read_moment(path)[0]
 
 
 def keep_sharpest(files: list[Path], log: logging.Logger) -> tuple[list[Path], int]:
@@ -1033,6 +1041,9 @@ def run_sort(
     timings: dict[str, float] = {}
     notices: list[str] = []
 
+    results_path = results_path or tc_store.default_path()
+    tc_fixes.Fixes(tc_fixes.fixes_path(results_path)).close()  # raises now, not later, if they cannot be read
+
     log.info("Source : %s", source)
     log.info("Output : %s", dest_root)
     log.info("Mode   : %s", "MOVE" if move else "COPY")
@@ -1073,7 +1084,8 @@ def run_sort(
     progress(0.05)
 
     # 2. Identify whatever has no saved result
-    store = tc_store.Store(results_path or tc_store.default_path(), model_id(), log)
+    fixes = tc_fixes.Fixes(tc_fixes.fixes_path(results_path))
+    store = tc_store.Store(results_path, model_id(), log)
     try:
         raws, combine, matcher, reused = _identify(
             files, store, country, region, name_birds, device, confidence, log, timings, notices,
@@ -1083,13 +1095,25 @@ def run_sort(
         check()
         status("Previewing (dry run)…" if dry_run else "Copying files…")
         sort_start = time.perf_counter()
+        if not dry_run:
+            tc_fixes.finish_waiting(fixes, store, dest_root, log)
         from tc_birds import common_names
-        jobs = []
-        for event_key, path, key in files:
-            animals, outcome = tc_labels.interpret(
-                raws[key], combine, confidence=confidence, country=country, region=region,
-                match_bird=matcher.match if matcher else None, bird_names=common_names())
-            jobs.append(tc_plan.Job(path, event_key, tc_labels.names_in(animals), outcome))
+
+        def reading_of(key):
+            r = tc_labels.read(raws[key], combine, confidence=confidence, country=country, region=region,
+                               match_bird=matcher.match if matcher else None, bird_names=common_names())
+            r.animals = tc_labels.names_in(r.animals)
+            return r
+        with ThreadPoolExecutor(8) as pool:  # reading a photo's time and camera is mostly waiting for the disk
+            moments = list(pool.map(lambda f: read_moment(f[1]) if f[1].suffix.lower() in IMAGE_EXTS else (None, None),
+                                    files))
+        check()
+        shots = [tc_bursts.Shot(camera, when, reading_of(key)) for (camera, when), (_, _, key) in zip(moments, files)]
+        bursts = tc_bursts.group(shots)
+        # Names are settled as if no fixes existed, so fixing one photo never changes its neighbours.
+        answers = tc_bursts.agree(shots, bursts)
+        jobs = [tc_plan.Job(path, event_key, r.animals, r.status, by_burst=bool(how), fixed=fixes.get(key))
+                for (event_key, path, key), (r, how) in zip(files, answers)]
         plan = tc_plan.make_plan(jobs, dest_root, source, store, same_content=is_already_copied, move=move,
                                  subfolders=subfolders, full_hash=compute_file_sha256 if dedupe_exact else None,
                                  step=lambda i: check())
@@ -1099,8 +1123,11 @@ def run_sort(
             progress(0.90 + 0.10 * i / max(len(plan), 1))
 
         tc_plan.execute(plan, dest_root, store, log, dry_run=dry_run, step=step)
+        records = _records(plan, jobs, files, answers, bursts, raws, store, source, dest_root,
+                           subfolders=subfolders, move=move, dry_run=dry_run)
     finally:
         store.close()
+        fixes.close()
     timings["sort_files"] = time.perf_counter() - sort_start
     timings["total_pipeline"] = time.perf_counter() - run_start
 
@@ -1124,6 +1151,7 @@ def run_sort(
         birds_named=sum(1 for j in jobs if any(a.cls == "aves" and a.level == tc_labels.SPECIES for a in j.animals)),
         results_reused=reused, burst_photos_left_out=left_out, unreadable=unreadable + failed, notices=notices,
         damaged=sum(1 for _, _, key in files if raws[key]["error"]), originals_left=sum(a.original_left for a in plan),
+        records=records,
     )
 
     # 4. Reports
@@ -1133,6 +1161,7 @@ def run_sort(
             "animals": [{"name": x.name, "confidence": round(x.score, 3)} for x in j.animals],
             "result": j.status, "action": a.kind if not a.error else "failed",
             "output": a.dst.relative_to(dest_root).as_posix() if a.dst else None,
+            "name_from_burst": j.by_burst, "fixed_by_user": j.fixed,
         } for a, j in zip(plan, jobs)]
         # The files are already sorted, so a report that is open in Excel must not look like a failed sort.
         try:
@@ -1155,6 +1184,30 @@ def run_sort(
     status(f"Complete — {n} file{'s' if n != 1 else ''} sorted")
     progress(1.0)
     return result
+
+
+def _records(plan, jobs, files, answers, bursts, raws, store, source, dest_root, *, subfolders, move, dry_run):
+    """One record per file for the Check tab, saying where each file really is."""
+    burst_of = {i: n for n, burst in enumerate(bursts) for i in burst}
+    records = []
+    for i, (action, job, (event_key, path, key), (reading, how)) in enumerate(zip(plan, jobs, files, answers)):
+        if action.kind == tc_plan.DUPLICATE:
+            continue
+        paths = []
+        if not dry_run and not action.error:
+            paths = [action.dst] + [p for p in action.extra
+                                    if store.placement(dest_root, p.relative_to(dest_root).as_posix())]
+        names = list(action.actual or action.names)
+        frame, box = reading.boxes.get(names[0]) or reading.best or (0, None)
+        frames = raws[key]["frames"]
+        records.append(tc_fixes.Record(
+            key=key, source=path, when=event_key, root=dest_root, subfolders=subfolders, names=names,
+            suggested=list(action.names), status=job.status, paths=paths,
+            score=next((a.score for a in job.animals if a.name == names[0]), 0.0),
+            is_original=not move and bool(paths) and source in paths[0].parents,
+            renamed=how == tc_bursts.ANOTHER, burst=burst_of.get(i), fixed=job.fixed is not None,
+            at=frames[frame].get("at") if frame < len(frames) else None, box=box))
+    return records
 
 
 def _identify(files, store, country, region, name_birds, device, confidence, log, timings, notices,
@@ -2296,6 +2349,10 @@ class TrailCamGUI:
             except Cancelled:
                 self._q.put(("log", "Run cancelled."))
                 self._q.put(("done", "cancelled"))
+            except tc_fixes.FixesUnreadable as e:
+                log.error("%s", e)
+                self._q.put(("error", str(e)))
+                self._q.put(("done", "error"))
             except Exception as e:
                 log.exception("Unexpected error")
                 self._q.put(("error", str(e)))
@@ -2445,24 +2502,28 @@ def main():
         log.error("%s", e)
         sys.exit(1)
 
-    run_sort(
-        source=source,
-        dest_root=dest_root,
-        confidence=confidence_threshold,
-        country=args.country,
-        region=args.region,
-        move=args.move,
-        dry_run=args.dry_run,
-        log=log,
-        subfolders=not args.no_subfolders,
-        sharpness=args.sharpest,
-        dedupe_exact=args.dedupe_exact,
-        use_exif_timestamps=args.use_exif_timestamps,
-        recursive=not args.no_recursive,
-        device=args.device,
-        name_birds=not args.no_bird_names,
-        report_csv=Path(args.report_csv).resolve() if args.report_csv else None,
-    )
+    try:
+        run_sort(
+            source=source,
+            dest_root=dest_root,
+            confidence=confidence_threshold,
+            country=args.country,
+            region=args.region,
+            move=args.move,
+            dry_run=args.dry_run,
+            log=log,
+            subfolders=not args.no_subfolders,
+            sharpness=args.sharpest,
+            dedupe_exact=args.dedupe_exact,
+            use_exif_timestamps=args.use_exif_timestamps,
+            recursive=not args.no_recursive,
+            device=args.device,
+            name_birds=not args.no_bird_names,
+            report_csv=Path(args.report_csv).resolve() if args.report_csv else None,
+        )
+    except tc_fixes.FixesUnreadable as e:
+        log.error("%s", e)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

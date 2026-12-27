@@ -39,6 +39,7 @@ class Store:
         self._log = log or logging.getLogger(__name__)
         self._raw: dict[str, dict] = {}
         self._placed: dict[tuple[str, str], list[str]] = {}
+        self._burst: dict[tuple[str, str], bool] = {}
         self._db: Optional[sqlite3.Connection] = None
         if path is None:
             return
@@ -61,6 +62,8 @@ class Store:
         self._db = sqlite3.connect(path, timeout=30)  # another window may be saving
         self._db.execute("CREATE TABLE IF NOT EXISTS results(key TEXT, model TEXT, raw TEXT, PRIMARY KEY(key, model))")
         self._db.execute("CREATE TABLE IF NOT EXISTS placed(root TEXT, path TEXT, names TEXT, PRIMARY KEY(root, path))")
+        # A table of its own, so version 1.5 can still use this file.
+        self._db.execute("CREATE TABLE IF NOT EXISTS burst_placed(root TEXT, path TEXT, PRIMARY KEY(root, path))")
         self._db.commit()
 
     def _give_up(self, error: Exception) -> None:
@@ -109,16 +112,30 @@ class Store:
         except ValueError:
             return None
 
-    def plan_place(self, root: Path, rel: str, names: list[str]) -> None:
+    def from_burst(self, root: Path, rel: str) -> bool:
+        """Whether the name this path was filed under came from the photos around it."""
+        place = self._place(root, rel)
+        if place in self._burst:
+            return self._burst[place]
+        return bool(self._run("SELECT 1 FROM burst_placed WHERE root=? AND path=?", place))
+
+    def plan_place(self, root: Path, rel: str, names: list[str], by_burst: bool = False) -> None:
         """Record a destination. Called, and flushed, before the file goes there."""
         place = self._place(root, rel)
         self._placed[place] = list(names)
+        self._burst[place] = by_burst
         self._run("INSERT OR REPLACE INTO placed VALUES(?,?,?)", (*place, json.dumps(names)))
+        if by_burst:
+            self._run("INSERT OR REPLACE INTO burst_placed VALUES(?,?)", place)
+        else:
+            self._run("DELETE FROM burst_placed WHERE root=? AND path=?", place)
 
     def forget_place(self, root: Path, rel: str) -> None:
         place = self._place(root, rel)
         self._placed.pop(place, None)
+        self._burst.pop(place, None)
         self._run("DELETE FROM placed WHERE root=? AND path=?", place)
+        self._run("DELETE FROM burst_placed WHERE root=? AND path=?", place)
 
     def flush(self) -> None:
         if self._db is not None:
