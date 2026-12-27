@@ -578,3 +578,68 @@ def test_a_fixed_original_inside_the_output_stays_and_is_not_copied(desk, move):
     assert desk.tree() == before
     go(False)
     assert desk.tree() == before
+
+
+def test_undoing_right_never_moves_the_file(desk):
+    r = desk.sort(name_birds=False)
+    jay, start = r.records[0], desk.tree()
+    assert jay.names == ["Blue Jay"] and jay.suggested == ["Bird"]
+    desk.fixer.right([jay])
+    assert desk.fixer.undo() == [] and desk.tree() == start and jay.names == ["Blue Jay"]
+
+
+def test_undo_goes_back_to_an_answer_that_was_still_waiting(desk, monkeypatch):
+    with monkeypatch.context() as m:
+        busy(m)
+        desk.fixer.fix([desk.jay], ["Osprey"])
+    desk.fixer.fix([desk.jay], ["Bald Eagle"])
+    assert desk.fixer.undo() == [] and OSPREY in desk.tree() and desk.jay.names == ["Osprey"]
+    assert desk.fixer.undo() == [] and JAY1 in desk.tree() and len(desk.tree()) == 4
+
+
+def test_undoing_right_restores_a_waiting_move(desk, monkeypatch):
+    with monkeypatch.context() as m:
+        busy(m)
+        desk.fixer.fix([desk.jay], ["Osprey"])
+    desk.fixer.right([desk.jay])
+    desk.fixer.undo()
+    assert OSPREY in desk.tree() and desk.answer("20260101_080000.jpg") == ["Osprey"]
+
+
+def test_undo_can_be_tried_again_when_the_file_is_locked(desk, monkeypatch):
+    desk.fixer.fix([desk.jay], ["Osprey"])
+
+    def locked(path):
+        raise PermissionError(13, "in use")
+    with monkeypatch.context() as m:
+        m.setattr(fx, "content_key", locked)
+        assert "Try it again" in desk.fixer.undo()[0] and desk.fixer.can_undo
+    assert desk.fixer.undo() == [] and JAY1 in desk.tree()
+
+
+def test_a_new_answer_replaces_a_waiting_move_even_after_a_dry_run(desk, monkeypatch, tmp_path):
+    with monkeypatch.context() as m:
+        busy(m)
+        desk.fixer.fix([desk.jay], ["Osprey"])
+    r = desk.sort(dry_run=True)
+    desk.fixer.fix([r.records[0]], ["Bald Eagle"])
+    f, s = desk.fixes(), Store(desk.results, ts.model_id())
+    assert f.waiting() == []
+    f.close(), s.close()
+    desk.sort()
+    assert any("Bald Eagle" in p for p in desk.tree()) and OSPREY not in desk.tree()
+
+
+@pytest.mark.parametrize("move", [False, True])
+def test_a_new_file_answered_during_the_sort_gets_that_answer(desk, monkeypatch, tmp_path, move):
+    real, out = ts.tc_plan.execute, tmp_path / "late"
+
+    def late(*a, **k):
+        f = desk.fixes()
+        f.save({desk.jay.key: ["Osprey"]}, [])
+        f.close()
+        real(*a, **k)
+    monkeypatch.setattr(ts.tc_plan, "execute", late)
+    r = ts.run_sort(desk.src, out, 0.4, "USA", "VA", move, False, ts.logging.getLogger("t"), results_path=desk.results)
+    assert OSPREY in files(out) and len(files(out)) == 4 and r.records[0].names == ["Osprey"]
+    assert r.records[0].paths == [out / OSPREY]

@@ -1152,7 +1152,7 @@ def run_sort(
         tc_plan.execute(plan, dest_root, store, log, dry_run=dry_run, step=step,
                          answered=lambda i: fixes.latest(files[i][2]) != jobs[i].fixed)
         if not dry_run:
-            _refile_other_copies(plan, jobs, dest_root, store, subfolders, log)
+            _follow_answers(plan, jobs, files, fixes, dest_root, store, subfolders, log)
         records = _records(plan, jobs, files, answers, bursts, raws, store, source, dest_root,
                            subfolders=subfolders, move=move, dry_run=dry_run)
     finally:
@@ -1217,22 +1217,33 @@ def run_sort(
     return result
 
 
-def _refile_other_copies(plan, jobs, dest_root, store, subfolders, log):
-    """A fix covers every identical copy the app put in the output, not only the one matched to a source file."""
+def _follow_answers(plan, jobs, files, fixes, dest_root, store, subfolders, log):
+    """Give every copy the app put in the output its latest answer.
+
+    That covers identical copies not matched to a source file, and fixes another window saved during this sort.
+    """
     taken = set()
-    for action, job in zip(plan, jobs):
-        if not job.fixed or action.error:
+    for action, job, (_, _, key) in zip(plan, jobs, files):
+        answer = fixes.latest(key)
+        if not answer or action.error or action.kind == tc_plan.DUPLICATE:
             continue
-        for n, path in enumerate(action.extra):
-            if not store.placement(dest_root, path.relative_to(dest_root).as_posix()) or \
-                    tc_plan.right_place(dest_root, path, job.fixed, subfolders):
+        late = answer != job.fixed
+        job.fixed = answer
+        for n, path in enumerate([action.dst, *action.extra]):
+            if n == 0 and not late or \
+                    not store.placement(dest_root, path.relative_to(dest_root).as_posix()) or \
+                    tc_plan.right_place(dest_root, path, answer, subfolders) or not path.exists():
                 continue
-            dst = tc_plan.free_path(dest_root, job.when, job.fixed, path.suffix, subfolders, taken)
+            dst = tc_plan.free_path(dest_root, job.when, answer, path.suffix, subfolders, taken)
             try:
-                tc_plan.refile(dest_root, path, dst, job.fixed, store)
-                action.extra[n] = dst
+                tc_plan.refile(dest_root, path, dst, answer, store)
             except OSError as e:
-                log.warning("Could not move another copy of %s: %s", action.src.name, e)
+                log.warning("Could not move a copy of %s: %s", action.src.name, e)
+                continue
+            if n == 0:
+                action.dst, action.actual = dst, answer
+            else:
+                action.extra[n - 1] = dst
 
 
 def _records(plan, jobs, files, answers, bursts, raws, store, source, dest_root, *, subfolders, move, dry_run):

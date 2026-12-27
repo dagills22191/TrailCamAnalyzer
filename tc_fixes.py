@@ -10,9 +10,9 @@ import os
 import re
 import sqlite3
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Callable, Optional
 
 from tc_labels import BLANK, REVIEW
 from tc_plan import free_path, refile, right_place
@@ -126,11 +126,10 @@ class Fixes:
         except (sqlite3.Error, ValueError, OSError, FixesUnreadable):
             return self.get(key)
 
-    def save(self, changes: dict[str, Optional[list[str]]], moves: list[Move],
-             cancel: Iterable[tuple[str, str]] = ()) -> None:
+    def save(self, changes: dict[str, Optional[list[str]]], moves: list[Move]) -> None:
         """Remember answers (None forgets one) and the moves they call for, all or nothing.
 
-        cancel lists (output folder, path) of files whose earlier waiting moves no longer apply.
+        A new answer replaces any move still waiting for an earlier one.
         """
         if self._db is None:
             self._create()
@@ -140,7 +139,7 @@ class Fixes:
                     self._db.execute("DELETE FROM fixes WHERE key=?", (key,))
                 else:
                     self._db.execute("INSERT OR REPLACE INTO fixes VALUES(?,?)", (key, json.dumps(names)))
-            self._db.executemany("DELETE FROM waiting WHERE root=? AND path=?", list(cancel))
+            self._db.executemany("DELETE FROM waiting WHERE key=?", [(key,) for key in changes])
             self._db.executemany("INSERT OR REPLACE INTO waiting VALUES(?,?,?,?,?)",
                                  [(m.root, m.path, m.target, m.key, json.dumps(m.names)) for m in moves])
         for key, names in changes.items():
@@ -149,14 +148,15 @@ class Fixes:
             else:
                 self._answers[key] = list(names)
 
-    def waiting(self, root: Path) -> list[Move]:
+    def waiting(self, root: Optional[Path] = None) -> list[Move]:
         if self._db is None:
             return []
         try:
             rows = self._db.execute("SELECT root, path, target, key, names FROM waiting").fetchall()
         except sqlite3.Error as e:
             raise FixesUnreadable(self.path, e) from e
-        return [Move(r, p, t, k, tuple(json.loads(n))) for r, p, t, k, n in rows if r.lower() == str(root).lower()]
+        return [Move(r, p, t, k, tuple(json.loads(n))) for r, p, t, k, n in rows
+                if root is None or r.lower() == str(root).lower()]
 
     def done(self, move: Move) -> None:
         try:
@@ -265,6 +265,8 @@ class _Click:
     after: dict[str, list[str]]
     looked: list[tuple[Record, list[str]]]
     moved: list[_Moved]
+    replaced: list[Move]         # moves that were still waiting for an earlier answer
+    stood: set[Path]             # where the files were when the user clicked
 
 
 class Fixer:
@@ -304,9 +306,9 @@ class Fixer:
             return [str(e)]
         store = self._open_store()
         try:
-            click = _Click({k: fixes.get(k) for k in after}, after, [(r, r.names) for r in touched], [])
+            click = _Click({k: fixes.get(k) for k in after}, after, [(r, r.names) for r in touched], [],
+                           [m for m in fixes.waiting() if m.key in after], {p for r in touched for p in r.paths})
             taken: set[str] = set()
-            cancel = []
             for r in touched:
                 names = after[r.key]
                 for path in r.paths:
@@ -314,7 +316,6 @@ class Fixer:
                     placement = store.placement(r.root, rel)
                     if placement is None and id(r) not in chosen:
                         continue
-                    cancel.append((str(r.root), rel))
                     if not move or r.is_original or right_place(r.root, path, names, r.subfolders):
                         continue
                     dst = free_path(r.root, r.when, names, path.suffix, r.subfolders, taken)
@@ -322,7 +323,7 @@ class Fixer:
                         Move(str(r.root), rel, dst.relative_to(r.root).as_posix(), r.key, tuple(names)),
                         r.names, placement, store.from_burst(r.root, rel)))
             try:
-                fixes.save(after, [m.move for m in click.moved], cancel)
+                fixes.save(after, [m.move for m in click.moved])
             except (sqlite3.Error, OSError, FixesUnreadable) as e:
                 return [f"The fix could not be saved, so nothing was moved ({e})."]
             self._clicks.append(click)
@@ -362,12 +363,11 @@ class Fixer:
             if not keys:
                 self._clicks.pop()
                 return ["That file was answered again in another window, so it was left as it is."]
-            back = self._moves_back(click, keys, store)
             try:
-                fixes.save({k: click.before[k] for k in keys}, [m.move for m in back],
-                           [(m.move.root, m.move.path) for m in click.moved if m.move.key in keys])
+                back = self._moves_back(click, keys, store)
+                fixes.save({k: click.before[k] for k in keys}, [m.move for m in back])
             except (sqlite3.Error, OSError, FixesUnreadable) as e:
-                return [f"The undo could not be saved, so nothing was moved ({e})."]
+                return [f"The undo did not work, so nothing was moved ({e}). Try it again."]
             self._clicks.pop()
 
             now = [r for r in self._records if r.key in keys]
@@ -399,21 +399,29 @@ class Fixer:
 
     def _moves_back(self, click: _Click, keys: set[str], store: Store) -> list[_Moved]:
         """What has to move to reverse a click, going by where the files are now."""
-        back, handled = [], set()
+        back, handled = [], set(click.stood)
+        replaced = {(m.root, m.path): m for m in click.replaced if m.key in keys}
         for m in click.moved:
             root = Path(m.move.root)
             now = m.now or root / m.move.target
             if m.move.key not in keys:
                 continue
-            handled.add(root / m.move.path)
             if root.is_dir():
                 if not now.exists() or content_key(now) != m.move.key:
                     continue  # never moved, or moved on since; the records below say where it is
             elif m.now is None:
                 continue
             handled.add(now)
+            first = replaced.pop((m.move.root, m.move.path), None)
+            if first:  # the answer before this one never got its move, so go straight there
+                back.append(_Moved(replace(first, path=now.relative_to(root).as_posix()), list(first.names),
+                                   list(first.names), False))
+                continue
             back.append(_Moved(Move(m.move.root, now.relative_to(root).as_posix(), m.move.path, m.move.key,
                                     tuple(m.placement or m.names)), m.names, m.placement, m.by_burst))
+        for m in replaced.values():
+            if (Path(m.root) / m.path).exists() or not Path(m.root).is_dir():
+                back.append(_Moved(m, list(m.names), list(m.names), False))
         # Files a later sort put under the undone names, in this output or with other settings.
         taken: set[str] = set()
         for r in self._records:
