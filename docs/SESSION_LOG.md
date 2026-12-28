@@ -2,7 +2,7 @@
 
 Newest first. Each entry cites its commits; `git log` is the full backstop.
 
-## 2026-12-27 — 1.6.0 (built, not released)
+## 2026-12-28 — 1.6.0 (released)
 
 - **Filing rules** for turkeys, people with dogs, empty scenes, and bursts, all from saved results. On 33,635 real files: `Review` 4,253 to 1,038, `Mammal` 739 to 301, known wrong rare names 27 to 5. On the feeder card, 6 of 1,228 files are filed differently.
 - **Check tab:** doubtful results as pictures, with Right, Fix and Undo. Fixes are saved by content in their own file before anything moves, and later sorts never undo them.
@@ -12,7 +12,9 @@ Newest first. Each entry cites its commits; `git log` is the full backstop.
 - **Fair test on 5,883 files the rules had never seen**, labeled blind and compared with 1.5.0: 167 filed differently. Of 48 sampled that moved to `Blank`, all 48 were empty. Of the 42 others clear enough to judge, 1.6 was right on 36 and wrong on 6 (3 squirrels given the wrong species, 3 with no animal visible); 1.5.0 was right on 13, vague on 27, wrong on 2.
 - **Known limit:** `Review` fell only from 998 to 878 there. About 800 of those are one camera, mostly the same log in snow, boxed as an animal every time. Idea for 1.7: treat a box that never moves, in scenes the model calls blank, as scenery.
 - Both packaged apps sorted real folders (471 and 232 files) with every file intact and the same folders as the source code, apart from one video.
-- **Still to do before release:** Tim tries the Check tab.
+- **Tim tried the Check tab** on 471 files: 33 answered, 16 of them name changes. Added from that: zoom, **Nothing there** on every tile, and an empty list that says it is empty because it was all answered.
+- Zoom was tested by running the source code in a real window, and by Tim in the installed GPU version. The CPU installer was not installed; its packaged app sorted 232 files correctly.
+- **Released v1.6.0** with both installers (tag at `2b4c010`).
 
 ## 2026-12-26 — 1.5.0 (released)
 
