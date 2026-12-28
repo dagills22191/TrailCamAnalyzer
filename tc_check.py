@@ -79,6 +79,15 @@ def tiles_for(records: list[Record], show: str) -> list[Tile]:
     return fold((r, "checked by you" if r.fixed else "") for r in chosen)
 
 
+def nothing_left(records: list[Record]) -> str:
+    """Why the list is empty: the user has been through it, or there was nothing doubtful."""
+    n = sum(r.fixed for r in records)
+    why = f"All done. You have already checked {n:,} of these files, and your answers are saved." if n > 1 else \
+        "All done. You have already checked 1 of these files, and your answer is saved." if n else \
+        "Nothing needs a look."
+    return why + "\nTo see the photos anyway, pick a folder from the Show menu above."
+
+
 def suggestions(text: str, used: list[str], known: list[str], limit: int = 40) -> list[str]:
     """Names to offer: ones already used first, then better matches first."""
     words = " ".join(text.lower().split())
@@ -304,8 +313,7 @@ class CheckTab:
         if not wanted:
             self._area.pack_forget()
             self._empty.configure(text=self._idle or (
-                "Nothing needs a look. Use Show to look through a folder." if self._show.get() == NEEDS
-                else "Nothing here."))
+                nothing_left(self._records) if self._show.get() == NEEDS else "Nothing here."))
             self._empty.pack(expand=True)
             return
         self._empty.pack_forget()

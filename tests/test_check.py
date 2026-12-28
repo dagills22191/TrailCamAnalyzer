@@ -125,3 +125,10 @@ def test_zoom_and_drag_stop_at_the_edges():
     assert view.layout(PHOTO, ROOM)[0][2] < 1
     view.zoom_by(0.0001, PHOTO, ROOM, (10, 10))
     assert view.layout(PHOTO, ROOM)[0] == (0, 0, 1, 1)
+
+
+def test_an_empty_list_says_whether_the_user_already_did_it():
+    done, other = rec("Bobcat", fixed=True), rec("Deer")
+    assert c.nothing_left([other]).startswith("Nothing needs a look.")
+    assert "already checked 1 of these files" in c.nothing_left([done, other])
+    assert "already checked 2 of these files" in c.nothing_left([done, done, other])
