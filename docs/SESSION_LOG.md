@@ -13,7 +13,7 @@ Newest first. Each entry cites its commits; `git log` is the full backstop.
 - **Known limit:** `Review` fell only from 998 to 878 there. About 800 of those are one camera, mostly the same log in snow, boxed as an animal every time. Idea for 1.7: treat a box that never moves, in scenes the model calls blank, as scenery.
 - Both packaged apps sorted real folders (471 and 232 files) with every file intact and the same folders as the source code, apart from one video.
 - **Tim tried the Check tab** on 471 files: 33 answered, 16 of them name changes. Added from that: zoom, **Nothing there** on every tile, and an empty list that says it is empty because it was all answered.
-- Zoom was tested by running the source code in a real window, and by Tim in the installed GPU version. The CPU installer was not installed; its packaged app sorted 232 files correctly.
+- Zoom was tested by running the source code in a real window, not separately in the installed app. Tim approved the release. The CPU installer was not installed; its packaged app sorted 232 files correctly.
 - **Released v1.6.0** with both installers (tag at `2b4c010`).
 
 ## 2026-12-26 — 1.5.0 (released)
