@@ -1,6 +1,7 @@
 """The Check tab: see what a sort did as pictures, and put a wrong name right."""
 from __future__ import annotations
 
+import gc
 import io
 import os
 import queue
@@ -18,6 +19,8 @@ RARE = 5       # a folder this small in one sort is worth a look
 UNSURE = 0.60  # so is a name less certain than this
 PAGE = 60      # tiles on screen at once
 MOST_ZOOM = 12
+SIZES = {"Small": (236, 158), "Medium": (340, 228), "Large": (480, 320), "Extra large": (700, 468)}
+KEPT = 250_000_000  # bytes of tile pictures to keep ready
 NEEDS = "Needs a look"
 _VIDEO = {".mp4", ".avi", ".mov"}
 
@@ -213,10 +216,19 @@ def load_picture(record: Record, size: Optional[tuple[int, int]], whole: bool = 
 
 # ---------------------------------------------------------------- the tab
 
-class CheckTab:
-    PICTURE = (236, 158)
+def trim(cache: OrderedDict, limit: int = KEPT) -> None:
+    """Drop the pictures used longest ago until the rest fit."""
+    total = sum(i.width * i.height * 3 for i in cache.values())
+    while total > limit and len(cache) > 1:
+        old = cache.popitem(last=False)[1]
+        total -= old.width * old.height * 3
 
-    def __init__(self, parent, ctk, theme: dict, fixer: Fixer, on_count: Callable[[int], None]):
+
+class CheckTab:
+    def __init__(self, parent, ctk, theme: dict, fixer: Fixer, on_count: Callable[[int], None],
+                 size: str = "Small", on_size: Callable[[str], None] = lambda size: None):
+        self.picture_size = SIZES.get(size, SIZES["Small"])
+        self._on_size = on_size
         self._ctk, self._theme, self._fixer, self._on_count = ctk, theme, fixer, on_count
         self._parent = parent
         self._records: list[Record] = []
@@ -240,7 +252,7 @@ class CheckTab:
         ctk.CTkLabel(bar, text="Show", **text).pack(side="left", padx=(4, 6))
         self._show = ctk.StringVar(value=NEEDS)
         self._menu = ctk.CTkOptionMenu(
-            bar, values=[NEEDS], width=220, height=28, command=self._on_show,
+            bar, values=[NEEDS], width=190, height=28, command=self._on_show,
             fg_color=theme["input"], button_color=theme["border"], button_hover_color=theme["close_hi"],
             text_color=theme["text"])
         self._menu.pack(side="left")
@@ -252,6 +264,13 @@ class CheckTab:
         self._next.pack(side="right", padx=2)
         self._back = self.button(bar, "Back", lambda: self._turn(-1), width=54)
         self._back.pack(side="right", padx=2)
+        self._sizes = ctk.CTkOptionMenu(
+            bar, values=list(SIZES), width=104, height=28, command=self._set_size,
+            fg_color=theme["input"], button_color=theme["border"], button_hover_color=theme["close_hi"],
+            text_color=theme["text"])
+        self._sizes.set(size if size in SIZES else "Small")
+        self._sizes.pack(side="right", padx=(0, 8))
+        ctk.CTkLabel(bar, text="Size", **text).pack(side="right", padx=(4, 6))
 
         self._message = ctk.CTkLabel(parent, text="", text_color=theme["warn"], anchor="w", justify="left",
                                      wraplength=720, font=ctk.CTkFont(size=12))
@@ -291,6 +310,7 @@ class CheckTab:
         self._busy = busy
         if busy:
             self._close_window()
+            gc.collect()  # here, because the sort's thread would stall cleaning up closed windows
         self._say(["A sort is running. You can fix names when it is done."] if busy and self._records else [])
         self._set_buttons()
 
@@ -338,11 +358,39 @@ class CheckTab:
             card.place(i // self._columns, i % self._columns)
 
     def _on_resize(self, event) -> None:
-        scale = self._ctk.ScalingTracker.get_widget_scaling(self._area) or 1.0
-        columns = max(1, int(event.width / scale) // (self.PICTURE[0] + 14))
+        columns = self._fitting(event.width)
         if columns != self._columns:
             self._columns = columns
             self._arrange()
+
+    def _fitting(self, width: int) -> int:
+        """How many tiles fit side by side in this many pixels."""
+        scale = self._ctk.ScalingTracker.get_widget_scaling(self._area) or 1.0
+        return max(1, int(width / scale) // (self.picture_size[0] + 18))
+
+    def _set_size(self, name: str) -> None:
+        """Show the tiles in another size, with the same photo at the top of the page."""
+        if SIZES[name] == self.picture_size:
+            return
+        shown = [c for c in self._cards if c.tile is not None]
+        top = self._area._parent_canvas.yview()[0]
+        row = int(top * -(-len(shown) // self._columns) + 0.5)
+        first = min(row * self._columns, max(0, len(shown) - 1))
+        self.picture_size = SIZES[name]
+        self._columns = self._fitting(self._area.winfo_width())
+        for card in self._cards:
+            card.fit()
+        self._draw()
+        self._on_size(name)
+        if first:
+            self._scroll_to(first, len(shown))
+
+    def _scroll_to(self, n: int, total: int) -> None:
+        if self._building:  # the tiles are still being made
+            self._parent.after(20, lambda: self._scroll_to(n, total))
+            return
+        self._area.update_idletasks()
+        self._area._parent_canvas.yview_moveto((n // self._columns) / -(-total // self._columns))
 
     def _summarise(self) -> None:
         needs = self._tiles if self._show.get() == NEEDS else tiles_for(self._records, NEEDS)
@@ -474,8 +522,7 @@ class CheckTab:
                 ticket, spot, image, done = self._ready.get_nowait()
                 if image is not None and spot[1]:  # a full-size photo is too big to keep
                     self._cache[spot] = image
-                    while len(self._cache) > 400:
-                        self._cache.popitem(last=False)
+                    trim(self._cache)
                 if ticket in self._asked:
                     self._asked.discard(ticket)
                     done(image)
@@ -492,19 +539,17 @@ class _Card:
         from PIL import Image
         self.tab, self.tile = tab, None
         ctk, theme = tab._ctk, tab._theme
-        width, height = tab.PICTURE
         self.frame = ctk.CTkFrame(tab._area, fg_color=theme["surface"], bg_color=theme["bg"],
                                   corner_radius=8)
-        self.blank = ctk.CTkImage(Image.new("RGBA", (1, 1)), size=tab.PICTURE)
-        self.image = ctk.CTkLabel(self.frame, text="", image=self.blank, width=width, height=height,
-                                  text_color=theme["dim"], cursor="hand2")
+        self.blank = ctk.CTkImage(Image.new("RGBA", (1, 1)), size=tab.picture_size)
+        self.image = ctk.CTkLabel(self.frame, text="", image=self.blank, text_color=theme["dim"], cursor="hand2")
         self.image.pack(padx=4, pady=(4, 2))
         self.image.bind("<Button-1>", lambda e: tab.open_whole(self.tile))
         self.name = ctk.CTkLabel(self.frame, text="", height=20, text_color=theme["text"],
-                                 font=ctk.CTkFont(size=13, weight="bold"), wraplength=width - 4)
+                                 font=ctk.CTkFont(size=13, weight="bold"))
         self.name.pack()
         self.note = ctk.CTkLabel(self.frame, text="", height=16, text_color=theme["dim"],
-                                 font=ctk.CTkFont(size=11), wraplength=width - 4)
+                                 font=ctk.CTkFont(size=11))
         self.note.pack()
         row = ctk.CTkFrame(self.frame, fg_color="transparent")
         row.pack(pady=(3, 7))
@@ -515,6 +560,15 @@ class _Card:
         self.buttons = self.right, self.fix, self.nothing, self.unsure
         for b in self.buttons:
             b.pack(side="left", padx=2)
+        self.fit()
+
+    def fit(self) -> None:
+        """Take the chosen size. Tiles are never thrown away: Tk pictures must not be cleaned up by a sort's thread."""
+        width, height = self.tab.picture_size
+        self.blank.configure(size=(width, height))
+        self.image.configure(width=width, height=height)
+        self.name.configure(wraplength=width - 4)
+        self.note.configure(wraplength=width - 4)
 
     def place(self, row: int, column: int) -> None:
         self.frame.grid(row=row, column=column, padx=5, pady=5, sticky="n")
@@ -533,7 +587,7 @@ class _Card:
         self.note.configure(text=note)
         self.image.configure(image=self.blank, text="")
         self.enable(not self.tab._busy)
-        size = tuple(int(v * 1.5) for v in self.tab.PICTURE)  # stays sharp on scaled displays
+        size = tuple(int(v * 1.5) for v in self.tab.picture_size)  # stays sharp on scaled displays
 
         def done(image, asked_for=tile):
             if self.tile is not asked_for:
@@ -541,7 +595,7 @@ class _Card:
             if image is None:
                 self.image.configure(text="No picture")
                 return
-            fit = min(self.tab.PICTURE[0] / image.width, self.tab.PICTURE[1] / image.height)
+            fit = min(self.tab.picture_size[0] / image.width, self.tab.picture_size[1] / image.height)
             self.image.configure(image=self.tab._ctk.CTkImage(
                 image, size=(max(1, int(image.width * fit)), max(1, int(image.height * fit)))))
         self.tab.picture(tile.first, size, False, done)

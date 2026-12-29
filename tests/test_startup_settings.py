@@ -96,3 +96,10 @@ def test_theme_dark_is_restored():
 def test_theme_unknown_value_falls_back_to_dark():
     assert resolve_startup_settings({"theme": "rainbow"})["theme"] == "dark"
     assert resolve_startup_settings({"theme": 123})["theme"] == "dark"
+
+
+def test_tile_size_is_remembered_and_checked():
+    assert resolve_startup_settings({})["tile_size"] == "Small"
+    assert resolve_startup_settings({"tile_size": "Extra large"})["tile_size"] == "Extra large"
+    for bad in ("Huge", 7, None, ["Large"]):
+        assert resolve_startup_settings({"tile_size": bad})["tile_size"] == "Small"

@@ -229,6 +229,7 @@ def resolve_startup_settings(config: dict) -> dict:
         "region": region,
         "confidence": confidence,
         "theme": theme,
+        "tile_size": config["tile_size"] if config.get("tile_size") in list(tc_check.SIZES) else "Small",
         "species_subfolders": _as_bool(config.get("species_subfolders"), True),
         "sharpness": _as_bool(config.get("sharpness"), False),
         "exif_fallback": _as_bool(config.get("exif_fallback"), True),
@@ -1974,7 +1975,8 @@ class TrailCamGUI:
         quiet = logging.getLogger("trailcam_check")
         fixer = tc_fixes.Fixer(lambda: tc_fixes.Fixes(tc_fixes.fixes_path(results)),
                                lambda: tc_store.Store(results, model_id(), quiet, wait=5))
-        self.check = tc_check.CheckTab(self.tabs.tab("Check"), ctk, THEME, fixer, self._on_check_count)
+        self.check = tc_check.CheckTab(self.tabs.tab("Check"), ctk, THEME, fixer, self._on_check_count,
+                                       self._settings["tile_size"], lambda size: save_config({"tile_size": size}))
 
     def _on_check_count(self, count: int):
         """Show on the tab itself how many files need a look."""

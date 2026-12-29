@@ -132,3 +132,13 @@ def test_an_empty_list_says_whether_the_user_already_did_it():
     assert c.nothing_left([other]).startswith("Nothing needs a look.")
     assert "already checked 1 of these files" in c.nothing_left([done, other])
     assert "already checked 2 of these files" in c.nothing_left([done, done, other])
+
+
+def test_kept_pictures_stay_within_the_memory_limit():
+    from collections import OrderedDict
+    from PIL import Image
+    cache = OrderedDict((n, Image.new("RGB", (100, 100))) for n in range(5))  # 30,000 bytes each
+    c.trim(cache, 90_000)
+    assert list(cache) == [2, 3, 4]
+    c.trim(cache, 10)
+    assert list(cache) == [4]  # the newest always stays

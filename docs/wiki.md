@@ -174,6 +174,7 @@ python trailcam_sorter.py   # from source
   - **Fix** lets you search for or type one or more names, or choose **Nothing there** or **Unsure**. The first name is the folder
   - **Nothing there** moves it to `Blank`. For a burst, it moves every photo in it
   - **Unsure** is for when you cannot tell either. It moves to `Review` and is not listed as doubtful again
+  - **Size** makes the pictures bigger or smaller, and is remembered
   - **Undo last fix** steps back through everything since the app was opened
   - Only sorted copies move. Originals on the card are never touched, unless **Move** is on for the sort
 - **Summary** — appears after a run completes with species counts and timing

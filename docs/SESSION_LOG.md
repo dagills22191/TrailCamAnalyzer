@@ -5,6 +5,7 @@ Newest first. Each entry cites its commits; `git log` is the full backstop.
 ## 2026-12-28 — 1.6.1 (built, not released)
 
 - **Unsure** button on every tile and in the big photo window, for photos the user cannot identify either. The file goes to `Review` and is not listed as doubtful again. It was only inside the Fix window before, as "Not sure".
+- **Size** menu for the tiles: Small, Medium, Large, Extra large. The choice is remembered.
 
 ## 2026-12-28 — 1.6.0 (released)
 
