@@ -302,3 +302,9 @@ def test_another_window_can_save_while_this_one_measures(blurry, tmp_path, monke
         return real(*a, **kw)
     monkeypatch.setattr(ts.tc_plan, "make_plan", make_plan)
     assert sort(blurry[0], tmp_path).species_counts == {"Reject": 1, "Review": 1}
+
+
+def test_a_blurry_photo_with_something_in_it_stays_in_review(blurry, tmp_path, monkeypatch):
+    real = ts.tc_labels.read
+    monkeypatch.setattr(ts.tc_labels, "read", lambda *a, **kw: ts.replace(real(*a, **kw), subject=True))
+    assert sort(blurry[0], tmp_path).species_counts == {"Review": 2} and blurry[1] == []

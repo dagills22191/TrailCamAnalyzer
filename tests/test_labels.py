@@ -240,5 +240,13 @@ def test_a_faint_box_that_may_be_an_animal_keeps_the_photo_from_being_scenery():
     assert reading(crop((BLANK, 0.9), det=None), boxed(crop((GRAY, 0.38), conf=0.3), [0, 0, 1, 1])).status == "blank"
 
 
+def test_a_blurred_photo_may_still_have_a_subject():
+    whole, small = [0, 0, 1, 0.9], [0.37, 0.42, 0.05, 0.07]
+    assert not reading(boxed(crop((BLANK, 0.6), conf=0.3), whole)).subject
+    assert reading(boxed(crop((BLANK, 0.6), conf=0.3), small)).subject          # a deer in the fog
+    assert reading(boxed(crop((GRAY, 0.25), conf=0.9), whole)).subject          # fur against the lens
+    assert not reading(boxed(crop((BLANK, 0.6), conf=0.3), whole), boxed(crop((BLANK, 0.6), conf=0.19), small)).subject
+
+
 def test_reject_is_not_a_species():
     assert t.is_vague("Reject") and t.SET_ASIDE["reject"] == t.REJECT

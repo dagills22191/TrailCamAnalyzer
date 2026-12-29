@@ -70,7 +70,7 @@ A photo with several species gets one copy, filed under the least common one, wi
 - **Bursts:** photos from one camera within 5 seconds of each other, and 15 seconds in all, are compared. Mammals that look alike (cats, dogs, bears, raccoons and similar) take the name with the most evidence, and `Mammal` or unsure photos take the burst's one named mammal. Birds and people are never changed this way.
 - **Empty scenes:** a parked vehicle or distant shelter in a scene the model calls blank no longer sends the file to `Review`.
 - **Things that never move:** a stump or log can be boxed as an animal in every photo. A file goes to `Blank` when all it shows is such a box, the classifier calls it blank, 5 other files from the same folder show the same over a day or more, and at least 90% of the boxes in that spot are blank. A feeder perch fails the last test, because named birds sit there. The decision is remembered, so sorting part of a card later changes nothing.
-- **Blurry photos:** a photo with no name that is badly blurred goes to `Reject` instead of `Review`. Photos where an animal was recognized are never rejected.
+- **Blurry photos:** a photo with no name that is badly blurred goes to `Reject` instead of `Review`. A photo stays in `Review` when a small box marks something in it, or when the classifier gave any box an animal's name, because a blurry animal is still worth a look.
 - **Bird names:** when SpeciesNet is less than 60% sure there is a bird at all, the bird model has to be 85% sure of the name instead of 70%.
 
 ### Saved results

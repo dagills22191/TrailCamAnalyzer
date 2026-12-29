@@ -1290,7 +1290,7 @@ def _set_aside(files, moments, answers, store, reject_blurry, status, check) -> 
     if not reject_blurry:
         return
     doubtful = [i for i, (_, path, _) in enumerate(files)
-                if answers[i][0].status == "review" and path.suffix.lower() in IMAGE_EXTS]
+                if answers[i][0].status == "review" and not answers[i][0].subject and path.suffix.lower() in IMAGE_EXTS]
     unknown = [i for i in doubtful if store.fact(files[i][2], "color") is None]
     if unknown:
         status("Looking for blurry photos…")

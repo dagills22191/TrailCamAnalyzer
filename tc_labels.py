@@ -18,6 +18,7 @@ SURE_BIRD = 0.90      # a bird this sure is filed as itself beside a turkey or a
 SURE_PERSON = 0.80    # from here the photo is about the person and their dog
 SOLID_BOX = 0.50      # a detector box this sure is worth a look
 SEEN_BOX = 0.20       # fainter boxes say nothing about a place
+SMALL_BOX = 0.05      # of the picture: it points at something, where a smear fills the frame
 NOTHING = 0.50        # the classifier is this sure a box holds nothing
 FEATURE_MIN = 0.10    # keep image features from here up, the lowest the slider goes
 
@@ -117,6 +118,7 @@ class Reading:
     # Every reason for Review: the box, if it is an animal box that holds nothing, or None.
     doubts: list[Optional[list]] = field(default_factory=list)
     sights: list[tuple[list, bool]] = field(default_factory=list)  # each box, and whether it is such a box
+    subject: bool = False                       # may hold something worth a look, however blurred
 
 
 def _is_turkey(crop: dict, minimum: float, combine: Callable) -> bool:
@@ -153,6 +155,7 @@ def read(raw: dict, combine: Callable, *, confidence: float, country: Optional[s
     boxes: dict[str, tuple[int, list]] = {}
     solid, solid_conf, animal_box = None, 0.0, False
     maybe_animal = False  # a box the classifier gave an animal's name, however faint
+    pointed = False       # a small box: the scene can be made out, and something stands in it
     doubts: list[Optional[list]] = [None] if raw.get("error") else []
     sights: list[tuple[list, bool]] = []
     for f, frame in enumerate(raw["frames"]):
@@ -168,6 +171,7 @@ def read(raw: dict, combine: Callable, *, confidence: float, country: Optional[s
                 solid, solid_conf = (f, box), det["conf"]
             if box and det["conf"] >= SEEN_BOX:
                 sights.append((box, _holds_nothing(crop)))
+                pointed |= box[2] * box[3] < SMALL_BOX
             maybe_animal |= crop["classes"][0].split(";")[-1] not in ("blank", "human", "vehicle")
             label, score = combine(crop["classes"], crop["scores"], crop["dets"])
             animal = animal_from_label(label, score, country, region, bird_names or {})
@@ -200,7 +204,8 @@ def read(raw: dict, combine: Callable, *, confidence: float, country: Optional[s
         return Reading(list(best.values()), "ok", boxes, solid, animal_box, sights=sights)
     if doubts and maybe_animal and None not in doubts:
         doubts.append(None)
-    return Reading([], "review" if doubts else "blank", boxes, solid, animal_box, doubts, sights)
+    return Reading([], "review" if doubts else "blank", boxes, solid, animal_box, doubts, sights,
+                   subject=maybe_animal or pointed)
 
 
 def interpret(raw: dict, combine: Callable, **settings) -> tuple[list[Animal], str]:
