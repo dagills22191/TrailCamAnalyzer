@@ -1,6 +1,6 @@
 # TrailCam Sorter — Wiki
 
-> Version 1.6.0 · Python app + Windows installer
+> Version 1.6.1 · Python app + Windows installer
 
 ---
 
@@ -171,8 +171,9 @@ python trailcam_sorter.py   # from source
 - **Preview** — a recent photo with an animal in it, updated as the run goes
 - **Check** — the last sort as pictures, doubtful ones first: photos renamed to match their burst, species with 5 files or fewer, names under 60%, then `Review`. Click a picture to see all of it, then scroll or use **−** and **+** to zoom, and drag to move around
   - **Right** keeps the name and remembers it
-  - **Fix** lets you search for or type one or more names, or choose **Nothing there** or **Not sure**. The first name is the folder
+  - **Fix** lets you search for or type one or more names, or choose **Nothing there** or **Unsure**. The first name is the folder
   - **Nothing there** moves it to `Blank`. For a burst, it moves every photo in it
+  - **Unsure** is for when you cannot tell either. It moves to `Review` and is not listed as doubtful again
   - **Undo last fix** steps back through everything since the app was opened
   - Only sorted copies move. Originals on the card are never touched, unless **Move** is on for the sort
 - **Summary** — appears after a run completes with species counts and timing
@@ -402,7 +403,7 @@ Every non-dry run writes `_sort_report.json` to the output folder:
 ```json
 {
   "generated": "2026-12-26T16:39:01",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "total_files_sorted": 471,
   "summary": {
     "files_scanned": 471, "photos": 350, "videos": 121,

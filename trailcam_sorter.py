@@ -56,7 +56,7 @@ import tc_store
 # Constants
 # ---------------------------------------------------------------------------
 
-__version__ = "1.6.0"
+__version__ = "1.6.1"
 
 # Amber accent used to signal a pending cancel (progress bar + status text).
 # Status accents, as (light, dark) so they re-theme with appearance mode.

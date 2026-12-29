@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import tc_fixes as fx
 import trailcam_sorter as ts
+from tc_check import needs_a_look
 from tc_store import Store
 from test_nothing_lost import BIRD, BLANK, card, files, sort, world  # noqa: F401  (fixtures)
 
@@ -84,6 +85,8 @@ def test_a_species_can_be_fixed_to_nothing_there_or_not_sure(desk, name):
     assert desk.jay.names == [name]
     desk.sort()
     assert sum(p.startswith(name + "/") for p in desk.tree()) == 2
+    jay = desk.records["20260101_080000.jpg"]
+    assert jay.names == [name] and jay not in [r for r, _ in needs_a_look(list(desk.records.values()))]
 
 
 def test_right_is_remembered(desk):

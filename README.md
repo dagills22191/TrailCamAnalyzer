@@ -8,7 +8,7 @@ Automatically identifies animals in trail camera photos and videos using Google 
 - **Names birds** — a second model picks among the birds that really occur in your state or country, and leaves a bird in `Bird/` when it isn't sure
 - **Looks at every photo and video itself** — videos are identified from their own frames (three, then six more if nothing is found)
 - **Several species in one photo** — one copy, filed under the less common one, with every name in the filename. With a person in the photo, it goes under `Domestic Dog` or `Human` unless there is a clearly identified bird
-- **Check and fix** — the Check tab shows the doubtful results as pictures. Click one to zoom in. Choose **Right**, **Fix** or **Nothing there**, and the app moves the file and remembers your answer
+- **Check and fix** — the Check tab shows the doubtful results as pictures. Click one to zoom in. Choose **Right**, **Fix**, **Nothing there** or **Unsure**, and the app moves the file and remembers your answer
 - **Plain folder names** — a real species, or `Bird`, `Squirrel`, `Mammal` or `Other Animal` when that's all it can tell
 - Renames all output files to `yyyy-mm-dd_HH-MM-SS_Species Name.ext` for easy browsing and sorting
 - Puts files with no animal found in `Blank/`, so nothing is silently left out. Skim that folder: a small or brief visitor can be missed
@@ -298,7 +298,7 @@ Each non-dry run writes `_sort_report.json` to the output folder.
 ```json
 {
   "generated": "2026-12-26T16:39:01",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "total_files_sorted": 471,
   "summary": {
     "files_scanned": 471, "photos": 350, "videos": 121,

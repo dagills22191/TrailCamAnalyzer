@@ -394,6 +394,10 @@ class CheckTab:
     def nothing(self, tile: Tile, records: Optional[list[Record]] = None) -> None:
         self.fix(tile, [BLANK], records)
 
+    def unsure(self, tile: Tile, records: Optional[list[Record]] = None) -> None:
+        """The user cannot tell either: it goes to Review and is not asked about again."""
+        self.fix(tile, [REVIEW], records)
+
     def fix(self, tile: Tile, names: list[str], records: Optional[list[Record]] = None) -> None:
         if not self._busy:
             self._after(tile, self._fixer.fix(records or tile.records, names))
@@ -504,18 +508,19 @@ class _Card:
         self.note.pack()
         row = ctk.CTkFrame(self.frame, fg_color="transparent")
         row.pack(pady=(3, 7))
-        self.right = tab.button(row, "Right", lambda: tab.right(self.tile), main=True, width=62)
-        self.right.pack(side="left", padx=3)
-        self.fix = tab.button(row, "Fix", lambda: tab.open_fix(self.tile), width=50)
-        self.fix.pack(side="left", padx=3)
-        self.nothing = tab.button(row, "Nothing there", lambda: tab.nothing(self.tile), width=100)
-        self.nothing.pack(side="left", padx=3)
+        self.right = tab.button(row, "Right", lambda: tab.right(self.tile), main=True, width=48)
+        self.fix = tab.button(row, "Fix", lambda: tab.open_fix(self.tile), width=36)
+        self.nothing = tab.button(row, "Nothing there", lambda: tab.nothing(self.tile), width=90)
+        self.unsure = tab.button(row, "Unsure", lambda: tab.unsure(self.tile), width=54)
+        self.buttons = self.right, self.fix, self.nothing, self.unsure
+        for b in self.buttons:
+            b.pack(side="left", padx=2)
 
     def place(self, row: int, column: int) -> None:
         self.frame.grid(row=row, column=column, padx=5, pady=5, sticky="n")
 
     def enable(self, on: bool) -> None:
-        for b in (self.right, self.fix, self.nothing):
+        for b in self.buttons:
             b.configure(state="normal" if on else "disabled")
 
     def put(self, tile: Optional[Tile]) -> None:
@@ -585,7 +590,7 @@ class _FixWindow:
         self.save_btn = tab.button(buttons, "Save", self.save, main=True, width=90)
         self.save_btn.pack(side="right")
         tab.button(buttons, "Nothing there", lambda: self.finish([BLANK]), width=110).pack(side="left")
-        tab.button(buttons, "Not sure", lambda: self.finish([REVIEW]), width=90).pack(side="left", padx=6)
+        tab.button(buttons, "Unsure", lambda: self.finish([REVIEW]), width=90).pack(side="left", padx=6)
         self.chosen = ctk.CTkFrame(body, fg_color="transparent", height=30)
         self.chosen.pack(side="bottom", fill="x")
         self.hint = ctk.CTkLabel(body, text="", text_color=theme["dim"], anchor="w", justify="left", wraplength=380,
@@ -748,6 +753,8 @@ class _Whole:
         self.into = tab.button(row, "+", lambda: self.zoom(1.5), width=36)
         self.into.pack(side="left", padx=(0, 8))
         self.play = tab.button(row, "Play video", self.open_video, width=100)
+        self.unsure = tab.button(row, "Unsure", self.on_unsure, width=80)
+        self.unsure.pack(side="right", padx=(6, 0))
         self.nothing = tab.button(row, "Nothing there", self.on_nothing, width=110)
         self.nothing.pack(side="right", padx=(6, 0))
         self.fix = tab.button(row, "Fix", lambda: tab.open_fix(tile, self.chosen(), self.win), width=100)
@@ -763,7 +770,7 @@ class _Whole:
 
     def count(self) -> None:
         state = "normal" if self.chosen() and not self.tab._busy else "disabled"
-        for b in (self.fix, self.right, self.nothing):
+        for b in (self.fix, self.right, self.nothing, self.unsure):
             b.configure(state=state)
 
     def on_right(self) -> None:
@@ -775,6 +782,11 @@ class _Whole:
         chosen = self.chosen()
         self.tab._close_window()
         self.tab.nothing(self.tile, chosen)
+
+    def on_unsure(self) -> None:
+        chosen = self.chosen()
+        self.tab._close_window()
+        self.tab.unsure(self.tile, chosen)
 
     def step(self, by: int) -> None:
         self.at = (self.at + by) % len(self.tile.records)

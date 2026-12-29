@@ -2,6 +2,10 @@
 
 Newest first. Each entry cites its commits; `git log` is the full backstop.
 
+## 2026-12-28 — 1.6.1 (built, not released)
+
+- **Unsure** button on every tile and in the big photo window, for photos the user cannot identify either. The file goes to `Review` and is not listed as doubtful again. It was only inside the Fix window before, as "Not sure".
+
 ## 2026-12-28 — 1.6.0 (released)
 
 - **Filing rules** for turkeys, people with dogs, empty scenes, and bursts, all from saved results. On 33,635 real files: `Review` 4,253 to 1,038, `Mammal` 739 to 301, known wrong rare names 27 to 5. On the feeder card, 6 of 1,228 files are filed differently.
