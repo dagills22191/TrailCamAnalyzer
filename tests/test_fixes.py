@@ -79,12 +79,12 @@ def test_the_first_name_is_always_the_folder(desk):
     assert "Blue Jay/2026-01-01_08-00-00_Blue Jay + Osprey.jpg" in desk.tree()
 
 
-@pytest.mark.parametrize("name", ["Blank", "Review"])
+@pytest.mark.parametrize("name", ["Blank", "Review", "Reject"])
 def test_a_species_can_be_fixed_to_nothing_there_or_not_sure(desk, name):
     assert desk.fixer.fix([desk.jay], ["Osprey", name]) == []
     assert desk.jay.names == [name]
     desk.sort()
-    assert sum(p.startswith(name + "/") for p in desk.tree()) == 2
+    assert sum(p.startswith(name + "/") for p in desk.tree()) == (1 if name == "Reject" else 2)
     jay = desk.records["20260101_080000.jpg"]
     assert jay.names == [name] and jay not in [r for r, _ in needs_a_look(list(desk.records.values()))]
 
@@ -646,3 +646,12 @@ def test_a_new_file_answered_during_the_sort_gets_that_answer(desk, monkeypatch,
     r = ts.run_sort(desk.src, out, 0.4, "USA", "VA", move, False, ts.logging.getLogger("t"), results_path=desk.results)
     assert OSPREY in files(out) and len(files(out)) == 4 and r.records[0].names == ["Osprey"]
     assert r.records[0].paths == [out / OSPREY]
+
+
+def test_undoing_a_reject_puts_the_file_back(desk):
+    before = desk.tree()
+    desk.fixer.fix([desk.jay], ["Reject"])
+    assert "Reject/2026-01-01_08-00-00_Reject.jpg" in desk.tree()
+    assert desk.fixer.undo() == [] and desk.tree() == before
+    desk.sort()
+    assert desk.tree() == before

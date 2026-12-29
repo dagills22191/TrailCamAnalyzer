@@ -2,6 +2,16 @@
 
 Newest first. Each entry cites its commits; `git log` is the full backstop.
 
+## 2026-12-29 — 1.7.0 (in progress, not released)
+
+- **Reject:** badly blurred photos without a name go to `Reject` instead of `Review`, and there is a Reject button. On saved results it takes 19 of 1,038 `Review` files on the woods set and 2 of 878 on the winter card.
+- **Things that never move** go to `Blank` when the classifier calls the box blank, others from the same folder show it over a day or more, and 90% of the boxes in that place are blank. Winter card: `Review` 878 to 225. Woods: 32 files. Feeder card: 4, all a stump. Without the 90% test it also took 3 birds on a perch and a squirrel.
+- **Before and after:** the big photo window shows the same camera's photos on either side, with **Same as this**.
+- **Bird names:** when SpeciesNet is under 60% sure of a bird, the bird model must be 85% sure of the name.
+- **Update notice**, at most one request a day, can be turned off.
+- Tested and left out: SpeciesNet 5.0.7 and BioCLIP 2.5 (no better on real photos), copying names from neighboring photos (right 11 times in 36), and one tile per burst (already there).
+- Two design reviews and one code review. The code review found 5 bugs, all fixed with tests: a 1970 camera date stopped the sort, sorting part of a card could turn a perch into scenery for good, a faintly named animal could be overlooked, Same as this could use a name that had just changed, and the saved results stayed locked during a sort.
+
 ## 2026-12-29 — 1.6.1 (released)
 
 - **Unsure** button on every tile and in the big photo window, for photos the user cannot identify either. The file goes to `Review` and is not listed as doubtful again. It was only inside the Fix window before, as "Not sure".

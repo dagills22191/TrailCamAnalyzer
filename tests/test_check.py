@@ -142,3 +142,37 @@ def test_kept_pictures_stay_within_the_memory_limit():
     assert list(cache) == [2, 3, 4]
     c.trim(cache, 10)
     assert list(cache) == [4]  # the newest always stays
+
+
+def test_rejects_are_never_listed_or_offered():
+    assert c.needs_a_look([rec("Reject", status="reject", score=0.0)]) == []
+    assert c.suggestions("", ["Reject", "Red Fox"], []) == ["Red Fox"]
+
+
+def shot(seconds, *names, camera="cam", **kw):
+    from datetime import datetime, timedelta
+    return rec(*names, camera=(camera,), taken=datetime(2026, 1, 1) + timedelta(seconds=seconds), **kw)
+
+
+def test_neighbours_are_the_nearest_photos_of_the_same_camera():
+    me = shot(100, "Review")
+    far, before, after = shot(39, "Human"), shot(40, "Human"), shot(103, "Red Fox")
+    others = [shot(99, "Bobcat", camera="other"), shot(200, "Bobcat"), rec("Bobcat"), far, after, before, me]
+    assert c.neighbours(others, c.Tile([me], "")) == (before, after)
+    assert c.neighbours([me, far], c.Tile([me], "")) == (None, None)
+    assert c.neighbours([rec("Review"), before], c.Tile([rec("Review")], "")) == (None, None)
+    assert (c.how_far(before, me), c.how_far(after, me)) == ("60 seconds before", "3 seconds later")
+
+
+def test_neighbours_leave_out_the_tile_and_copies_of_it():
+    a, b, end = shot(1, "Human"), shot(2, "Human"), shot(4, "Red Fox")
+    copy = shot(3, "Human")
+    copy.key = b.key
+    tile = c.Tile([a, b], "")
+    assert c.neighbours([a, b, copy, end], tile, 0) == (None, end) == c.neighbours([a, b, copy, end], tile, 1)
+
+
+def test_neighbours_in_the_same_second_go_by_name():
+    first, me, last = shot(5, "Human"), shot(5, "Review"), shot(5, "Red Fox")
+    assert c.neighbours([last, me, first], c.Tile([me], "")) == (first, last)
+    assert c.how_far(first, me) == "The same second"

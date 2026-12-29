@@ -13,11 +13,13 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from tc_fixes import Fixer, Record, check_name
-from tc_labels import BLANK, REVIEW, tidy
+from tc_labels import BLANK, REJECT, REVIEW, SET_ASIDE, tidy
 
 RARE = 5       # a folder this small in one sort is worth a look
 UNSURE = 0.60  # so is a name less certain than this
 PAGE = 60      # tiles on screen at once
+NEAR = 60      # seconds within which the photo before or after may help
+ASIDE = set(SET_ASIDE.values())
 MOST_ZOOM = 12
 SIZES = {"Small": (236, 158), "Medium": (340, 228), "Large": (480, 320), "Extra large": (700, 468)}
 KEPT = 250_000_000  # bytes of tile pictures to keep ready
@@ -42,7 +44,7 @@ def needs_a_look(records: list[Record]) -> list[tuple[Record, str]]:
     sizes = Counter(r.folder for r in records)
     found = []
     for r in records:
-        if r.fixed or r.folder == BLANK:
+        if r.fixed or r.folder in (BLANK, REJECT):
             continue
         size = sizes[r.folder]
         if r.folder == REVIEW:
@@ -97,7 +99,7 @@ def suggestions(text: str, used: list[str], known: list[str], limit: int = 40) -
     first: dict[str, str] = {}
     for n in [*used, *known]:
         first.setdefault(n.lower(), n)
-    names = [n for n in first.values() if n not in (BLANK, REVIEW)]
+    names = [n for n in first.values() if n not in ASIDE]
     mine = {n.lower() for n in used}
     if not words:
         return [n for n in names if n.lower() in mine][:limit]
@@ -115,7 +117,7 @@ def caption(tile: Tile) -> tuple[str, str]:
     """The two lines under a picture."""
     r = tile.first
     name = " + ".join(r.names[:3])
-    if r.score and r.folder not in (BLANK, REVIEW) and not r.fixed and not r.by_burst:
+    if r.score and r.folder not in ASIDE and not r.fixed and not r.by_burst:
         name += f"  {r.score:.0%}"
     notes = []
     if len(tile.records) > 1:
@@ -125,6 +127,28 @@ def caption(tile: Tile) -> tuple[str, str]:
     elif tile.reason:
         notes.append(tile.reason)
     return name, " · ".join(notes)
+
+
+def neighbours(records: list[Record], tile: Tile, at: int = 0) -> tuple[Optional[Record], Optional[Record]]:
+    """The photos the same camera took just before and just after one on a tile, leaving out the tile's own."""
+    me = tile.records[at]
+    if me.taken is None:
+        return None, None
+    mine = {r.key for r in tile.records}
+
+    def place(r: Record):
+        return r.taken, r.source.name
+    near = [r for r in records if r.taken is not None and r.camera == me.camera and r.key not in mine
+            and abs((r.taken - me.taken).total_seconds()) <= NEAR]
+    return max((r for r in near if place(r) < place(me)), key=place, default=None), \
+        min((r for r in near if place(r) > place(me)), key=place, default=None)
+
+
+def how_far(other: Record, me: Record) -> str:
+    seconds = round((other.taken - me.taken).total_seconds())
+    n = abs(seconds)
+    return "The same second" if not n else \
+        f"{n} second{'s' if n > 1 else ''} {'later' if seconds > 0 else 'before'}"
 
 
 # ---------------------------------------------------------------- pictures
@@ -432,6 +456,7 @@ class CheckTab:
         self._draw()
 
     def _on_undo(self) -> None:
+        self._close_window()
         self._say(self._fixer.undo())
         self.refresh(keep_page=True)
 
@@ -446,12 +471,17 @@ class CheckTab:
         """The user cannot tell either: it goes to Review and is not asked about again."""
         self.fix(tile, [REVIEW], records)
 
+    def reject(self, tile: Tile, records: Optional[list[Record]] = None) -> None:
+        """Too blurry to use."""
+        self.fix(tile, [REJECT], records)
+
     def fix(self, tile: Tile, names: list[str], records: Optional[list[Record]] = None) -> None:
         if not self._busy:
             self._after(tile, self._fixer.fix(records or tile.records, names))
 
     def _after(self, tile: Tile, messages: list[str]) -> None:
         """Take an answered tile off the page and bring the next one in, without redrawing the rest."""
+        self._close_window()  # it may show a name that has just changed
         self._say(messages)
         gone = [t for t in self._tiles if any(r.fixed for r in t.records)] if self._show.get() == NEEDS else []
         if gone != [tile] or any(not r.fixed for r in tile.records):
@@ -489,7 +519,7 @@ class CheckTab:
 
     def used_names(self) -> list[str]:
         folders = Counter(n for r in self._records for n in r.names)
-        return [n for n, _ in folders.most_common() if n not in (BLANK, REVIEW)]
+        return [n for n, _ in folders.most_common() if n not in ASIDE]
 
     # ---- pictures in the background
 
@@ -552,12 +582,15 @@ class _Card:
                                  font=ctk.CTkFont(size=11))
         self.note.pack()
         row = ctk.CTkFrame(self.frame, fg_color="transparent")
-        row.pack(pady=(3, 7))
-        self.right = tab.button(row, "Right", lambda: tab.right(self.tile), main=True, width=48)
-        self.fix = tab.button(row, "Fix", lambda: tab.open_fix(self.tile), width=36)
-        self.nothing = tab.button(row, "Nothing there", lambda: tab.nothing(self.tile), width=90)
-        self.unsure = tab.button(row, "Unsure", lambda: tab.unsure(self.tile), width=54)
-        self.buttons = self.right, self.fix, self.nothing, self.unsure
+        row.pack(pady=(3, 2))
+        below = ctk.CTkFrame(self.frame, fg_color="transparent")
+        below.pack(pady=(2, 7))
+        self.right = tab.button(row, "Right", lambda: tab.right(self.tile), main=True, width=99)
+        self.fix = tab.button(row, "Fix", lambda: tab.open_fix(self.tile), width=99)
+        self.nothing = tab.button(below, "Nothing there", lambda: tab.nothing(self.tile), width=90)
+        self.unsure = tab.button(below, "Unsure", lambda: tab.unsure(self.tile), width=54)
+        self.reject = tab.button(below, "Reject", lambda: tab.reject(self.tile), width=50)
+        self.buttons = self.right, self.fix, self.nothing, self.unsure, self.reject
         for b in self.buttons:
             b.pack(side="left", padx=2)
         self.fit()
@@ -641,10 +674,11 @@ class _FixWindow:
         # Packed from the bottom first, so the buttons are never pushed out of a small window.
         buttons = ctk.CTkFrame(body, fg_color="transparent")
         buttons.pack(side="bottom", fill="x", pady=(8, 0))
-        self.save_btn = tab.button(buttons, "Save", self.save, main=True, width=90)
+        self.save_btn = tab.button(buttons, "Save", self.save, main=True, width=80)
         self.save_btn.pack(side="right")
-        tab.button(buttons, "Nothing there", lambda: self.finish([BLANK]), width=110).pack(side="left")
-        tab.button(buttons, "Unsure", lambda: self.finish([REVIEW]), width=90).pack(side="left", padx=6)
+        tab.button(buttons, "Nothing there", lambda: self.finish([BLANK]), width=100).pack(side="left")
+        tab.button(buttons, "Unsure", lambda: self.finish([REVIEW]), width=70).pack(side="left", padx=6)
+        tab.button(buttons, "Reject", lambda: self.finish([REJECT]), width=66).pack(side="left")
         self.chosen = ctk.CTkFrame(body, fg_color="transparent", height=30)
         self.chosen.pack(side="bottom", fill="x")
         self.hint = ctk.CTkLabel(body, text="", text_color=theme["dim"], anchor="w", justify="left", wraplength=380,
@@ -718,7 +752,7 @@ class _FixWindow:
         except ValueError as e:
             self.hint.configure(text=str(e), text_color=self.tab._theme["error"])
             return False
-        if name.lower() in (BLANK.lower(), REVIEW.lower()):
+        if name.title() in ASIDE:
             self.finish([name.title()])
             return True
         if name.lower() not in (n.lower() for n in self.names):
@@ -759,6 +793,63 @@ class _FixWindow:
         self.tab.fix(self.tile, list(names), self.records)
 
 
+class _Side:
+    """The photo before or after, in the strip under the big one."""
+    SIZE = (126, 84)
+
+    def __init__(self, window: "_Whole", when: str):
+        from PIL import Image
+        self.window, self.when, self.record = window, when, None
+        tab = window.tab
+        ctk, theme = tab._ctk, tab._theme
+        self.frame = ctk.CTkFrame(window.strip, fg_color=theme["surface"], corner_radius=8)
+        self.blank = ctk.CTkImage(Image.new("RGBA", (1, 1)), size=self.SIZE)
+        self.image = ctk.CTkLabel(self.frame, text="", image=self.blank, width=self.SIZE[0], height=self.SIZE[1],
+                                  text_color=theme["dim"], cursor="hand2")
+        self.image.pack(side="left", padx=5, pady=5)
+        self.image.bind("<Button-1>", lambda e: window.visit(self.record))
+        words = ctk.CTkFrame(self.frame, fg_color="transparent")
+        words.pack(side="left", padx=(4, 10))
+        self.gap = ctk.CTkLabel(words, text="", height=18, text_color=theme["dim"], font=ctk.CTkFont(size=11))
+        self.gap.pack(anchor="w")
+        self.name = ctk.CTkLabel(words, text="", height=20, text_color=theme["text"], wraplength=200, justify="left",
+                                 font=ctk.CTkFont(size=13, weight="bold"))
+        self.name.pack(anchor="w", pady=(0, 3))
+        buttons = ctk.CTkFrame(words, fg_color="transparent")
+        buttons.pack(anchor="w")
+        self.look = tab.button(buttons, "Look", lambda: window.visit(self.record), width=54)
+        self.look.pack(side="left")
+        self.same = tab.button(buttons, "Same as this", lambda: window.same_as(self.record), width=92)
+
+    def put(self, record: Optional[Record], me: Record) -> None:
+        changed, self.record = record is not self.record, record
+        if record is None:
+            self.frame.pack_forget()
+            return
+        self.frame.pack(side="left" if self.when == "before" else "right", padx=5)
+        self.gap.configure(text=how_far(record, me))
+        self.name.configure(text=" + ".join(record.names[:3]))
+        self.look.configure(text="Go back" if self.window.guest is record else "Look")
+        if record.folder in ASIDE:
+            self.same.pack_forget()
+        else:
+            self.same.pack(side="left", padx=(6, 0))
+        if not changed:
+            return
+        self.image.configure(image=self.blank, text="")
+
+        def done(image, asked_for=record):
+            if self.record is not asked_for or not self.window.win.winfo_exists():
+                return
+            if image is None:
+                self.image.configure(text="No picture")
+                return
+            fit = min(self.SIZE[0] / image.width, self.SIZE[1] / image.height)
+            self.image.configure(image=self.window.tab._ctk.CTkImage(
+                image, size=(max(1, int(image.width * fit)), max(1, int(image.height * fit)))))
+        self.window.tab.picture(record, tuple(v * 2 for v in self.SIZE), False, done)
+
+
 class _Whole:
     """The whole photo, to zoom into, and for a burst each photo with a tick to leave it out."""
 
@@ -774,6 +865,9 @@ class _Whole:
         row.pack(side="bottom", fill="x", padx=14, pady=(4, 12))
         self.info = ctk.CTkLabel(self.win, text="", text_color=theme["dim"], font=ctk.CTkFont(size=12))
         self.info.pack(side="bottom", pady=(2, 2))
+        self.guest: Optional[Record] = None  # a neighbour being looked at; answers are off meanwhile
+        self.strip = ctk.CTkFrame(self.win, fg_color="transparent")
+        self.sides = [_Side(self, text) for text in ("before", "after")]
         dark = 1 if ctk.get_appearance_mode() == "Dark" else 0
         self.dim = theme["dim"][dark]
         self.canvas = tk.Canvas(self.win, bg=theme["bg"][dark], highlightthickness=0, bd=0)
@@ -807,6 +901,8 @@ class _Whole:
         self.into = tab.button(row, "+", lambda: self.zoom(1.5), width=36)
         self.into.pack(side="left", padx=(0, 8))
         self.play = tab.button(row, "Play video", self.open_video, width=100)
+        self.reject = tab.button(row, "Reject", self.on_reject, width=70)
+        self.reject.pack(side="right", padx=(6, 0))
         self.unsure = tab.button(row, "Unsure", self.on_unsure, width=80)
         self.unsure.pack(side="right", padx=(6, 0))
         self.nothing = tab.button(row, "Nothing there", self.on_nothing, width=110)
@@ -823,9 +919,16 @@ class _Whole:
         return [r for r, t in zip(self.tile.records, self.ticks) if t.get()]
 
     def count(self) -> None:
-        state = "normal" if self.chosen() and not self.tab._busy else "disabled"
-        for b in (self.fix, self.right, self.nothing, self.unsure):
-            b.configure(state=state)
+        able = bool(self.chosen()) and not self.tab._busy
+        for b in (self.fix, self.right, self.nothing, self.unsure, self.reject):
+            b.configure(state="normal" if able and self.guest is None else "disabled")
+        theme, on = self.tab._theme, able and self.guest is None
+        self.right.configure(fg_color=theme["accent"] if on else theme["border"],
+                             text_color_disabled=theme["dim"])  # bright green would look ready to press
+        if len(self.tile.records) > 1:
+            self.tick.configure(state="normal" if self.guest is None else "disabled")
+        for side in self.sides:
+            side.same.configure(state="normal" if able else "disabled")
 
     def on_right(self) -> None:
         chosen = self.chosen()
@@ -842,16 +945,47 @@ class _Whole:
         self.tab._close_window()
         self.tab.unsure(self.tile, chosen)
 
+    def on_reject(self) -> None:
+        chosen = self.chosen()
+        self.tab._close_window()
+        self.tab.reject(self.tile, chosen)
+
+    def same_as(self, other: Record) -> None:
+        chosen = self.chosen()
+        self.tab._close_window()
+        self.tab.fix(self.tile, list(other.names), chosen)
+
+    def visit(self, other: Optional[Record]) -> None:
+        """Look at a neighbour, or with None or the same one again, go back to the photo being judged."""
+        self.guest = None if other is self.guest else other
+        self.count()
+        self.draw()
+
+    @property
+    def showing(self) -> Record:
+        return self.guest or self.tile.records[self.at]
+
     def step(self, by: int) -> None:
         self.at = (self.at + by) % len(self.tile.records)
+        self.guest = None
+        self.count()
         self.draw()
 
     def draw(self) -> None:
-        r = self.tile.records[self.at]
+        me, r = self.tile.records[self.at], self.showing
+        found = neighbours(self.tab._records, self.tile, self.at)
+        for side, other in zip(self.sides, found):
+            side.put(other, me)
+        if any(found):
+            self.strip.pack(side="bottom", pady=(4, 0), before=self.canvas)
+        else:
+            self.strip.pack_forget()
         if len(self.tile.records) > 1:
             self.tick.configure(variable=self.ticks[self.at])
         w = r.when
         place = f"{self.at + 1} of {len(self.tile.records)} · " if len(self.tile.records) > 1 else ""
+        if self.guest is not None:
+            place = "Not the photo you are checking · "
         self.info.configure(text=f"{place}{w[:4]}-{w[4:6]}-{w[6:8]} {w[9:11]}:{w[11:13]}:{w[13:15]} · {r.picture.name}"
                                  " · scroll to zoom, drag to move")
         if r.picture.suffix.lower() in _VIDEO:
@@ -863,8 +997,8 @@ class _Whole:
         self.photo, self.sharp, self.note = None, False, "Loading…"
         self.redraw()
 
-        def done(image, asked_for=self.at):
-            if asked_for != self.at or not self.win.winfo_exists() or self.sharp:
+        def done(image, asked_for=r):
+            if asked_for is not self.showing or not self.win.winfo_exists() or self.sharp:
                 return
             self.photo, self.note = image, "This file cannot be shown."
             self.redraw()
@@ -920,14 +1054,14 @@ class _Whole:
         """Swap the quick small copy for every pixel of the photo."""
         self.sharp = True  # asked for once
 
-        def done(image, asked_for=self.at, view=self.view):
+        def done(image, view=self.view):
             if image is not None and self.view is view and self.win.winfo_exists():
                 self.photo = image
                 self.redraw()
-        self.tab.picture(self.tile.records[self.at], None, True, done)
+        self.tab.picture(self.showing, None, True, done)
 
     def open_video(self) -> None:
-        path = self.tile.records[self.at].picture
+        path = self.showing.picture
         try:
             if sys.platform == "win32":
                 os.startfile(path)

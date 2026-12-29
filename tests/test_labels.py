@@ -201,3 +201,44 @@ def test_a_reading_says_where_each_animal_is():
     raw = {"error": None, "frames": [{"crops": []}, {"crops": [c]}]}
     r = t.read(raw, lambda c, s, d: (c[0], s[0]), confidence=0.4, country="USA", region="VA")
     assert r.boxes == {"Eastern Gray Squirrel": (1, [0.1, 0.2, 0.3, 0.4])} and r.best == (1, [0.1, 0.2, 0.3, 0.4])
+
+
+@pytest.mark.parametrize("birds,named,expected", [
+    (0.60, 0.70, "Blue Jay"), (0.59, 0.70, "Bird"), (0.59, 0.84, "Bird"), (0.59, 0.85, "Blue Jay"), (0.60, 0.69, "Bird")])
+def test_a_faint_bird_needs_a_surer_name(birds, named, expected):
+    assert list(run(crop((AVES, birds), feat="x"), match=lambda f: ("Blue Jay", named))[0]) == [expected]
+
+
+def reading(*crops, error=None):
+    def combine(classes, scores, dets):  # like the real one, which does not call a boxed animal blank
+        return ("u;;;;;;animal", scores[0]) if dets and classes[0] == BLANK else (classes[0], scores[0])
+    return t.read({"error": error, "frames": [{"crops": list(crops)}]}, combine, confidence=0.4, country="USA",
+                  region="VA", bird_names=BIRDS)
+
+
+def boxed(c, box):
+    c["dets"][0]["bbox"] = box
+    return c
+
+
+def test_review_keeps_every_reason():
+    here, there = [0.1, 0.1, 0.2, 0.2], [0.6, 0.6, 0.2, 0.2]
+    r = reading(boxed(crop((BLANK, 0.9)), here), boxed(crop((BLANK, 0.8), conf=0.6), there))
+    assert r.status == "review" and r.doubts == [here, there] and r.sights == [(here, True), (there, True)]
+    assert reading(boxed(crop((BLANK, 0.49)), here)).doubts == [None]           # not sure it is empty
+    assert reading(boxed(crop((GRAY, 0.3)), here)).doubts == [None]             # may be an animal
+    assert reading(boxed(crop((BLANK, 0.9), det="human"), here)).doubts == [None]
+    assert reading(boxed(crop((BLANK, 0.9)), here), error="bad").doubts == [None, here]
+    assert reading(boxed(crop((GRAY, 0.9)), here)).doubts == []
+    faint = reading(boxed(crop((BLANK, 0.9), conf=0.19), here))
+    assert faint.doubts == [here] and faint.sights == []
+
+
+def test_a_faint_box_that_may_be_an_animal_keeps_the_photo_from_being_scenery():
+    stump = boxed(crop((BLANK, 0.9)), [0.1, 0.1, 0.2, 0.2])
+    assert reading(stump, boxed(crop((GRAY, 0.38), conf=0.3), [0.6, 0.6, 0.2, 0.2])).doubts[-1] is None
+    assert reading(crop((BLANK, 0.9), det=None), boxed(crop((GRAY, 0.38), conf=0.3), [0, 0, 1, 1])).status == "blank"
+
+
+def test_reject_is_not_a_species():
+    assert t.is_vague("Reject") and t.SET_ASIDE["reject"] == t.REJECT

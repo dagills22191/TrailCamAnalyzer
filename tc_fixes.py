@@ -11,10 +11,11 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-from tc_labels import BLANK, REVIEW
+from tc_labels import SET_ASIDE
 from tc_plan import free_path, refile, right_place
 from tc_store import Store, content_key
 
@@ -229,7 +230,7 @@ class Record:
     subfolders: bool
     names: list[str]             # what it is really filed under
     suggested: list[str]         # what the rules say, leaving out any fix
-    status: str                  # ok | blank | review
+    status: str                  # ok, or a key of SET_ASIDE
     score: float = 0.0           # certainty of the name it is filed under
     paths: list[Path] = field(default_factory=list)  # sorted copies; empty after a dry run
     is_original: bool = False    # the sorted file is the user's own original, so it stays
@@ -239,6 +240,8 @@ class Record:
     fixed: bool = False
     at: Optional[float] = None   # where in a video the animal was found
     box: Optional[list[float]] = None  # x, y, width, height, as parts of the picture
+    camera: Optional[tuple] = None  # folder, make and model
+    taken: Optional[datetime] = None  # from the photo itself; None for videos
 
     @property
     def folder(self) -> str:
@@ -290,7 +293,7 @@ class Fixer:
 
     def fix(self, records: list[Record], names: list[str]) -> list[str]:
         """Refile under names, the first one being the folder. Returns anything the user should know."""
-        for alone in (BLANK, REVIEW):
+        for alone in SET_ASIDE.values():
             if alone in names:
                 names = [alone]
         names = list({n.lower(): n for n in reversed(names)}.values())[::-1]

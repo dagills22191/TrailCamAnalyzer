@@ -42,6 +42,7 @@ class Store:
         self._raw: dict[str, dict] = {}
         self._placed: dict[tuple[str, str], list[str]] = {}
         self._burst: dict[tuple[str, str], bool] = {}
+        self._facts: dict[tuple[str, str], float] = {}
         self._db: Optional[sqlite3.Connection] = None
         if path is None:
             return
@@ -66,6 +67,8 @@ class Store:
         self._db.execute("CREATE TABLE IF NOT EXISTS placed(root TEXT, path TEXT, names TEXT, PRIMARY KEY(root, path))")
         # A table of its own, so version 1.5 can still use this file.
         self._db.execute("CREATE TABLE IF NOT EXISTS burst_placed(root TEXT, path TEXT, PRIMARY KEY(root, path))")
+        self._db.execute("CREATE TABLE IF NOT EXISTS facts(key TEXT, model TEXT, name TEXT, value REAL, "
+                         "PRIMARY KEY(key, model, name))")
         self._db.commit()
 
     def _give_up(self, error: Exception) -> None:
@@ -98,6 +101,17 @@ class Store:
     def put(self, key: str, raw: dict) -> None:
         self._raw[key] = raw
         self._run("INSERT OR REPLACE INTO results VALUES(?,?,?)", (key, self._model, json.dumps(raw)))
+
+    def fact(self, key: str, name: str) -> Optional[float]:
+        """A number worked out about a file earlier, such as its sharpness."""
+        if (key, name) in self._facts:
+            return self._facts[key, name]
+        rows = self._run("SELECT value FROM facts WHERE key=? AND model=? AND name=?", (key, self._model, name))
+        return rows[0][0] if rows else None
+
+    def set_fact(self, key: str, name: str, value: float) -> None:
+        self._facts[key, name] = value
+        self._run("INSERT OR REPLACE INTO facts VALUES(?,?,?,?)", (key, self._model, name, value))
 
     @staticmethod
     def _place(root: Path, rel: str) -> tuple[str, str]:

@@ -37,26 +37,30 @@ import subprocess
 import sys
 import threading
 import time
+import webbrowser
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
+import tc_blur
 import tc_bursts
 import tc_check
 import tc_fixes
 import tc_labels
 import tc_plan
+import tc_scenery
 import tc_store
+import tc_update
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 
-__version__ = "1.6.1"
+__version__ = "1.7.0"
 
 # Amber accent used to signal a pending cancel (progress bar + status text).
 # Status accents, as (light, dark) so they re-theme with appearance mode.
@@ -236,6 +240,8 @@ def resolve_startup_settings(config: dict) -> dict:
         "dedupe_exact": _as_bool(config.get("dedupe_exact"), False),
         "write_csv": _as_bool(config.get("write_csv"), False),
         "name_birds": _as_bool(config.get("name_birds"), True),
+        "reject_blurry": _as_bool(config.get("reject_blurry"), True),
+        "check_updates": _as_bool(config.get("check_updates"), True),
         "device": device,
         # Action toggles always start in the safe state, never persisted.
         "move": False,
@@ -436,6 +442,9 @@ def format_run_summary(result: "RunResult") -> dict:
     blanks = result.species_counts.get(tc_labels.BLANK, 0)
     if blanks:
         notes.append(f"no animal found: {blanks} in Blank — worth a quick look")
+    rejects = result.species_counts.get(tc_labels.REJECT, 0)
+    if rejects:
+        notes.append(f"too blurry to use: {rejects} in Reject")
     if result.relabeled:
         notes.append(f"moved to a better folder: {result.relabeled}")
     if result.already_sorted_skipped:
@@ -1035,6 +1044,7 @@ def run_sort(
     recursive: bool = True,
     device: str = "cpu",
     name_birds: bool = True,
+    reject_blurry: bool = True,
     report_csv: Optional[Path] = None,
     results_path: Optional[Path] = None,
     progress_callback: Optional[Callable[[float], None]] = None,
@@ -1140,6 +1150,7 @@ def run_sort(
         bursts = tc_bursts.group(shots)
         # Names are settled as if no fixes existed, so fixing one photo never changes its neighbours.
         answers = tc_bursts.agree(shots, bursts)
+        _set_aside(files, moments, answers, store, reject_blurry, status, check)
         jobs = [tc_plan.Job(path, event_key, r.animals, r.status, by_burst=bool(how), fixed=fixes.get(key))
                 for (event_key, path, key), (r, how) in zip(files, answers)]
         plan = tc_plan.make_plan(jobs, dest_root, source, store, same_content=is_already_copied, move=move,
@@ -1154,7 +1165,7 @@ def run_sort(
                          answered=lambda i: fixes.latest(files[i][2]) != jobs[i].fixed)
         if not dry_run:
             _follow_answers(plan, jobs, files, fixes, dest_root, store, subfolders, log)
-        records = _records(plan, jobs, files, answers, bursts, raws, store, source, dest_root,
+        records = _records(plan, jobs, files, moments, answers, bursts, raws, store, source, dest_root,
                            subfolders=subfolders, move=move, dry_run=dry_run)
     finally:
         store.close()
@@ -1247,11 +1258,64 @@ def _follow_answers(plan, jobs, files, fixes, dest_root, store, subfolders, log)
                 action.extra[n - 1] = dst
 
 
-def _records(plan, jobs, files, answers, bursts, raws, store, source, dest_root, *, subfolders, move, dry_run):
+def _set_aside(files, moments, answers, store, reject_blurry, status, check) -> None:
+    """Take photos of scenery and useless blurs out of Review. Changes answers in place."""
+    def filename_time(path):
+        m = EVENT_PATTERN.match(path.name)
+        try:
+            return datetime.strptime(m[1], "%Y%m%d_%H%M%S") if m else None
+        except ValueError:
+            return None
+
+    def answer(i, folder):
+        reading, how = answers[i]
+        answers[i] = replace(reading, status=folder), how
+
+    seen = [tc_scenery.Seen(path.parent, key, when or filename_time(path), reading)
+            for (_, path, key), (_, when), (reading, _) in zip(files, moments, answers)]
+    found = tc_scenery.find(seen, check)
+    for i, (_, _, key) in enumerate(files):
+        if not tc_scenery.could_be(answers[i][0]):
+            continue
+        # Remembered, because part of a card may show too little, or only the empty photos of a perch.
+        verdict, before = found.get(i, 0), store.fact(key, "scenery") or 0
+        if verdict and verdict != before and abs(verdict) >= abs(before):
+            store.set_fact(key, "scenery", verdict)
+        else:
+            verdict = before
+        if verdict > 0:
+            answer(i, "blank")
+    store.flush()  # or another window could not save anything until this sort is done
+
+    if not reject_blurry:
+        return
+    doubtful = [i for i, (_, path, _) in enumerate(files)
+                if answers[i][0].status == "review" and path.suffix.lower() in IMAGE_EXTS]
+    unknown = [i for i in doubtful if store.fact(files[i][2], "color") is None]
+    if unknown:
+        status("Looking for blurry photos…")
+        with ThreadPoolExecutor(4) as pool:
+            for start in range(0, len(unknown), 16):
+                check()
+                some = unknown[start:start + 16]
+                for i, numbers in zip(some, pool.map(lambda i: tc_blur.measure(files[i][1]), some)):
+                    if numbers:
+                        store.set_fact(files[i][2], "sharpness", numbers[0])
+                        store.set_fact(files[i][2], "color", numbers[1])
+                store.flush()
+    for i in doubtful:
+        sharpness, color = (store.fact(files[i][2], name) for name in ("sharpness", "color"))
+        if color is not None and tc_blur.is_blurred(sharpness, color):
+            answer(i, "reject")
+
+
+def _records(plan, jobs, files, moments, answers, bursts, raws, store, source, dest_root, *, subfolders, move,
+             dry_run):
     """One record per file for the Check tab, saying where each file really is."""
     burst_of = {i: n for n, burst in enumerate(bursts) for i in burst}
     records = []
-    for i, (action, job, (event_key, path, key), (reading, how)) in enumerate(zip(plan, jobs, files, answers)):
+    for i, (action, job, (event_key, path, key), (camera, taken), (reading, how)) in enumerate(
+            zip(plan, jobs, files, moments, answers)):
         if action.kind == tc_plan.DUPLICATE:
             continue
         paths = []
@@ -1267,7 +1331,8 @@ def _records(plan, jobs, files, answers, bursts, raws, store, source, dest_root,
             score=next((a.score for a in job.animals if a.name == names[0]), 0.0),
             is_original=bool(paths) and source in paths[0].parents and (not move or action.kind == tc_plan.SKIP),
             renamed=how == tc_bursts.ANOTHER, by_burst=bool(how), burst=burst_of.get(i), fixed=job.fixed is not None and (not paths or names == job.fixed or path in paths),
-            at=frames[frame].get("at") if frame < len(frames) else None, box=box))
+            at=frames[frame].get("at") if frame < len(frames) else None, box=box,
+            camera=camera, taken=taken))
     return records
 
 
@@ -1470,6 +1535,7 @@ class TrailCamGUI:
         self._busy = False
         self._anim_tick = 0.0
         self._cancel_event = threading.Event()
+        self._update_reply: Optional[queue.Queue] = None  # while GitHub is being asked
         # Live-preview state (reset each run in _on_run).
         self._auto_switching = False
         self._preview_shown = False
@@ -1484,6 +1550,7 @@ class TrailCamGUI:
         self._build_ui()
         # After the window is up, offer GPU on first run if hardware is present.
         self.root.after(400, self._maybe_prompt_gpu)
+        self.root.after(1500, self._look_for_update)
 
     def _build_ui(self):
         ctk = self.ctk
@@ -1555,6 +1622,12 @@ class TrailCamGUI:
             command=self._on_toggle_theme,
         )
         self.theme_btn.pack(side="right")
+
+        # Shown under the header only when there is a newer version.
+        self._header = hdr
+        self.update_btn = ctk.CTkButton(
+            self.root, text="", height=30, corner_radius=0, fg_color=CARD, hover_color=CLOSE_H, text_color=TEXT,
+            font=ctk.CTkFont(size=12), command=lambda: webbrowser.open(tc_update.PAGE))
 
         # ── Tabbed body + persistent run bar ─────────────────────────────
         # The run bar is packed first against the bottom so it stays pinned;
@@ -1708,6 +1781,23 @@ class TrailCamGUI:
             fg_color=GREEN, hover_color=GREEN_H, checkmark_color="white",
         ), "Use a second model to name birds. Needs a country (and state in the USA). "
            "The first run downloads about 1.7 GB. Birds it isn't sure about stay in Bird.").pack(side="left")
+
+        chk_row3 = ctk.CTkFrame(opts, fg_color="transparent")
+        chk_row3.pack(fill="x", padx=16, pady=(0, 8))
+
+        self.reject_var = ctk.BooleanVar(value=self._settings["reject_blurry"])
+        tip(ctk.CTkCheckBox(
+            chk_row3, text="Put blurry photos in Reject", variable=self.reject_var,
+            fg_color=GREEN, hover_color=GREEN_H, checkmark_color="white",
+        ), "Photos too blurry to use go to a Reject folder instead of Review, so you don't have to check them. "
+           "Photos where an animal was recognized are never rejected.").pack(side="left", padx=(0, 22))
+
+        self.updates_var = ctk.BooleanVar(value=self._settings["check_updates"])
+        tip(ctk.CTkCheckBox(
+            chk_row3, text="Tell me about new versions", variable=self.updates_var,
+            fg_color=GREEN, hover_color=GREEN_H, checkmark_color="white", command=self._on_updates_toggled,
+        ), "Once a day, ask GitHub whether there is a newer version. Nothing is downloaded, and nothing about "
+           "you or your photos is sent.").pack(side="left")
 
         device_row = ctk.CTkFrame(opts, fg_color="transparent")
         device_row.pack(fill="x", padx=16, pady=(0, 8))
@@ -2305,6 +2395,42 @@ class TrailCamGUI:
         except ValueError as e:
             self._append_log(str(e))
 
+    def _on_updates_toggled(self) -> None:
+        save_config({"check_updates": self.updates_var.get()})
+        self._look_for_update()
+
+    def _look_for_update(self) -> None:
+        """Say so when there is a newer version, asking at most once a day and never holding up the window."""
+        if not self.updates_var.get():
+            self.update_btn.pack_forget()
+            return
+        config = load_config()
+        self._say_newer(config.get("update_latest"))
+        if self._update_reply is not None or not tc_update.due(config.get("update_checked"), time.time()):
+            return
+        self._update_reply = reply = queue.Queue()
+        threading.Thread(target=lambda: reply.put(tc_update.latest()), daemon=True).start()
+        self.root.after(500, self._update_answer)
+
+    def _update_answer(self) -> None:
+        try:
+            version = self._update_reply.get_nowait()
+        except queue.Empty:
+            self.root.after(500, self._update_answer)
+            return
+        self._update_reply = None
+        save_config({"update_checked": time.time(), **({"update_latest": version} if version else {})})
+        if version:
+            if self.updates_var.get():
+                self._say_newer(version)
+
+    def _say_newer(self, version) -> None:
+        if tc_update.newer(version, __version__):
+            self.update_btn.configure(text=f"Version {version.strip().lstrip('v')} is out. Click to see what's new.")
+            self.update_btn.pack(fill="x", after=self._header)
+        else:
+            self.update_btn.pack_forget()
+
     def _collect_settings(self) -> dict:
         """Read current GUI fields into a config dict for persistence.
 
@@ -2324,6 +2450,8 @@ class TrailCamGUI:
             "dedupe_exact": self.dedupe_var.get(),
             "write_csv": self.csv_var.get(),
             "name_birds": self.birds_var.get(),
+            "reject_blurry": self.reject_var.get(),
+            "check_updates": self.updates_var.get(),
             "device": self._device_value(),
         }
 
@@ -2419,6 +2547,7 @@ class TrailCamGUI:
             use_exif_timestamps=self.exif_var.get(),
             device=self._device_value(),
             name_birds=self.birds_var.get(),
+            reject_blurry=self.reject_var.get(),
             report_csv=(dest_root / "_sort_report.csv") if self.csv_var.get() else None,
         )
 
@@ -2507,6 +2636,8 @@ def main():
                         help="Retired in 1.5 and ignored: videos are now identified from their own frames.")
     parser.add_argument("--no-bird-names", action="store_true",
                         help="Do not name bird species; file every bird as Bird.")
+    parser.add_argument("--no-reject", action="store_true",
+                        help="Leave blurry photos in Review instead of moving them to Reject.")
     parser.add_argument("--classifier-backend", choices=CLASSIFIER_BACKENDS, default="speciesnet",
                         help="Classifier backend implementation (default: speciesnet).")
     parser.add_argument("--use-exif-timestamps", action="store_true", dest="use_exif_timestamps",
@@ -2607,6 +2738,7 @@ def main():
             recursive=not args.no_recursive,
             device=args.device,
             name_birds=not args.no_bird_names,
+            reject_blurry=not args.no_reject,
             report_csv=Path(args.report_csv).resolve() if args.report_csv else None,
         )
     except tc_fixes.FixesUnreadable as e:

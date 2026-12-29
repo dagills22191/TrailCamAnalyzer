@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
-from tc_labels import BLANK, REVIEW, Animal, file_label, is_vague, order_names
+from tc_labels import BLANK, REJECT, SET_ASIDE, Animal, file_label, is_vague, order_names
 from tc_store import Store
 
 COPY, MOVE, RELABEL, SKIP, DUPLICATE = "copy", "move", "relabel", "skip", "duplicate"
@@ -33,7 +33,7 @@ class Job:
     src: Path
     when: str                       # YYYYMMDD_HHMMSS
     animals: list[Animal] = field(default_factory=list)
-    status: str = "ok"              # ok | blank | review
+    status: str = "ok"              # ok, or a key of SET_ASIDE
     by_burst: bool = False          # the name came from the photos around this one
     fixed: Optional[list[str]] = None  # the user's own answer; beats everything else
 
@@ -77,7 +77,7 @@ def _index_by_size(root: Path) -> dict[int, list[Path]]:
 
 
 def home_of(root: Path, names: list[str], subfolders: bool) -> Path:
-    return root / names[0] if subfolders or names[0] == BLANK else root
+    return root / names[0] if subfolders or names[0] in (BLANK, REJECT) else root
 
 
 def label_of(root: Path, path: Path) -> Optional[str]:
@@ -126,6 +126,9 @@ def make_plan(jobs: list[Job], dest_root: Path, source: Path, store: Store, *,
         for a in job.animals:
             counts[a.name] += 1
 
+    def unfixed(job: Job, previous: Optional[list[str]] = None) -> list[str]:
+        return [SET_ASIDE[job.status]] if job.status in SET_ASIDE else order_names(job.animals, counts, previous)
+
     index = _index_by_size(dest_root) if dest_root.is_dir() else {}
     claimed: set[Path] = set()   # earlier copies already matched to a source file
     reserved: set[str] = set()   # destinations handed out in this plan
@@ -166,8 +169,7 @@ def make_plan(jobs: list[Job], dest_root: Path, source: Path, store: Store, *,
                 seen.add(digest)
 
         def wanted(previous: Optional[list[str]] = None) -> list[str]:
-            return job.fixed or {"blank": [BLANK], "review": [REVIEW]}.get(job.status) or \
-                order_names(job.animals, counts, previous)
+            return job.fixed or unfixed(job, previous)
 
         try:
             size = job.src.stat().st_size
@@ -217,7 +219,7 @@ def make_plan(jobs: list[Job], dest_root: Path, source: Path, store: Store, *,
                            by_burst=job.by_burst and not job.fixed))
     for action, job in zip(plan, jobs):
         action.automatic = action.names if not job.fixed else \
-            {"blank": [BLANK], "review": [REVIEW]}.get(job.status) or order_names(job.animals, counts)
+            unfixed(job)
     _free_twins(plan)
     return plan
 

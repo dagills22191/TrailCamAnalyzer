@@ -1,6 +1,6 @@
 # TrailCam Sorter — Wiki
 
-> Version 1.6.1 · Python app + Windows installer
+> Version 1.7.0 · Python app + Windows installer
 
 ---
 
@@ -69,6 +69,9 @@ A photo with several species gets one copy, filed under the least common one, wi
 - **Turkeys:** when SpeciesNet is at least 60% sure of a wild turkey, that beats the bird model, and other birds in the same photo need 90%.
 - **Bursts:** photos from one camera within 5 seconds of each other, and 15 seconds in all, are compared. Mammals that look alike (cats, dogs, bears, raccoons and similar) take the name with the most evidence, and `Mammal` or unsure photos take the burst's one named mammal. Birds and people are never changed this way.
 - **Empty scenes:** a parked vehicle or distant shelter in a scene the model calls blank no longer sends the file to `Review`.
+- **Things that never move:** a stump or log can be boxed as an animal in every photo. A file goes to `Blank` when all it shows is such a box, the classifier calls it blank, 5 other files from the same folder show the same over a day or more, and at least 90% of the boxes in that spot are blank. A feeder perch fails the last test, because named birds sit there. The decision is remembered, so sorting part of a card later changes nothing.
+- **Blurry photos:** a photo with no name that is badly blurred goes to `Reject` instead of `Review`. Photos where an animal was recognized are never rejected.
+- **Bird names:** when SpeciesNet is less than 60% sure there is a bird at all, the bird model has to be 85% sure of the name instead of 70%.
 
 ### Saved results
 
@@ -174,6 +177,8 @@ python trailcam_sorter.py   # from source
   - **Fix** lets you search for or type one or more names, or choose **Nothing there** or **Unsure**. The first name is the folder
   - **Nothing there** moves it to `Blank`. For a burst, it moves every photo in it
   - **Unsure** is for when you cannot tell either. It moves to `Review` and is not listed as doubtful again
+  - **Reject** is for photos too blurry to use. It moves to `Reject` and is not listed again
+  - **Before and after:** the big photo window shows the photos the same camera took just before and after, up to a minute away. **Look** shows one large, and **Same as this** gives your photo its name. The answer buttons are off while you look at another photo
   - **Size** makes the pictures bigger or smaller, and is remembered
   - **Undo last fix** steps back through everything since the app was opened
   - Only sorted copies move. Originals on the card are never touched, unless **Move** is on for the sort
@@ -237,6 +242,7 @@ python trailcam_sorter.py "D:/TrailCam/June2024" --verbose
 | `--no-recursive` | off | Scan top-level only, skip subfolders |
 | `--sharpest` | off | Keep only the sharpest image per burst (videos always included) |
 | `--no-bird-names` | off | File every bird as `Bird` |
+| `--no-reject` | off | Leave blurry photos in `Review` |
 | `--use-exif-timestamps` | on | Use EXIF date/time when filename lacks a timestamp |
 | `--no-exif-timestamps` | — | Disable EXIF fallback; require strict timestamp filenames |
 | `--report-csv` | — | Path to write species/category counts CSV |
@@ -271,6 +277,7 @@ Retired in 1.5, accepted but ignored: `--video-match-mode`, `--event-window-seco
 
 Special folders:
 - **`Review/`** — low-confidence results and classification failures
+- **`Reject/`** — photos with no name that are too blurry to use
 - **`Blank/`** — files where no animal was found (worth a quick look; small, blurred or brief visitors can be missed)
 - **`Bird/`, `Squirrel/`, `Mammal/`, `Other Animal/`** — the app could tell roughly what it was
 - **`_sort_report.json`** — full run summary with species counts, timing, and every animal found in each file
@@ -344,6 +351,7 @@ Every file is routed based on its prediction score:
 | Score ≥ threshold + identified species | `Species Name/` subfolder |
 | Score < threshold | `Review/` |
 | Blank frame detected | `Blank/` |
+| No name, and badly blurred | `Reject/` |
 | Classification failure | `Review/` |
 | Human / Vehicle detected | `Human/` or `Vehicle/` |
 
@@ -404,7 +412,7 @@ Every non-dry run writes `_sort_report.json` to the output folder:
 ```json
 {
   "generated": "2026-12-26T16:39:01",
-  "version": "1.6.1",
+  "version": "1.7.0",
   "total_files_sorted": 471,
   "summary": {
     "files_scanned": 471, "photos": 350, "videos": 121,
@@ -470,6 +478,9 @@ Tests live in `tests/` and cover:
 | `tc_bursts.py` | Makes mammal photos from one burst agree |
 | `tc_fixes.py` | Saves, applies and undoes the user's fixes |
 | `tc_check.py` | The Check tab |
+| `tc_scenery.py` | Finds boxes round things that never move |
+| `tc_blur.py` | Measures how blurred a photo is |
+| `tc_update.py` | Asks GitHub for the newest version number |
 | `tc_plan.py` | Decides what to copy, move or leave alone, then does it |
 | `tc_store.py` | Saved results |
 | `tools/` | Regenerates `data/birds.json` and `data/bird_text.npz` |

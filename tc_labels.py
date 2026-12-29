@@ -7,13 +7,18 @@ from typing import Callable, Optional
 
 SPECIES, GROUP, DOMESTIC, HUMAN, VEHICLE = range(5)  # filing order, most interesting first
 BIRD, SQUIRREL, MAMMAL, OTHER = "Bird", "Squirrel", "Mammal", "Other Animal"
-REVIEW, BLANK, UNMATCHED = "Review", "Blank", "Unmatched Videos"
+REVIEW, BLANK, REJECT, UNMATCHED = "Review", "Blank", "Reject", "Unmatched Videos"
+SET_ASIDE = {"blank": BLANK, "review": REVIEW, "reject": REJECT}  # folders for files without a name
 BIRD_NAME_MIN = 0.70  # BioCLIP 2 must be at least this sure to name a bird
+FAINT_BIRD = 0.60     # when SpeciesNet is less sure than this that there is a bird at all,
+FAINT_BIRD_NAME_MIN = 0.85  # the name must be surer, because BioCLIP 2 calls anything a bird
 TURKEY = "Wild Turkey"
 TURKEY_MIN = 0.60     # SpeciesNet this sure of a turkey beats the bird model
 SURE_BIRD = 0.90      # a bird this sure is filed as itself beside a turkey or a person
 SURE_PERSON = 0.80    # from here the photo is about the person and their dog
 SOLID_BOX = 0.50      # a detector box this sure is worth a look
+SEEN_BOX = 0.20       # fainter boxes say nothing about a place
+NOTHING = 0.50        # the classifier is this sure a box holds nothing
 FEATURE_MIN = 0.10    # keep image features from here up, the lowest the slider goes
 
 _POULTRY = {"domestic chicken", "domestic goose", "indian peafowl", "helmeted guineafowl"}
@@ -24,6 +29,7 @@ _NOT_AN_ANSWER = {"", "animal", "unknown", "no cv result"}
 _WHITETAIL_ONLY = set("AL AR CT DC DE FL GA IA IL IN KY LA MA MD ME MI MN MO MS NC NH NJ NY OH PA RI SC TN VA VT "
                       "WI WV".split())
 _VAGUE = {BIRD.lower(), SQUIRREL.lower(), MAMMAL.lower(), OTHER.lower(), REVIEW.lower(), BLANK.lower(),
+          REJECT.lower(),
           UNMATCHED.lower(), "animal", "unknown", "carnivorous mammal", "amphibian",
           "arachnids", "bandicoot", "bat", "butterflies and moths", "caiman", "falcon", "frogs", "gastropods", "insect",
           "lizards and snakes", "malacostracan", "millipede", "owl", "primate", "reptile", "rodent", "small mammal",
@@ -108,6 +114,9 @@ class Reading:
     boxes: dict[str, tuple[int, list]] = field(default_factory=dict)  # name -> (frame, box)
     best: Optional[tuple[int, list]] = None     # the most solid box, named or not
     animal_box: bool = False                    # a solid animal box that nobody could name
+    # Every reason for Review: the box, if it is an animal box that holds nothing, or None.
+    doubts: list[Optional[list]] = field(default_factory=list)
+    sights: list[tuple[list, bool]] = field(default_factory=list)  # each box, and whether it is such a box
 
 
 def _is_turkey(crop: dict, minimum: float, combine: Callable) -> bool:
@@ -116,6 +125,12 @@ def _is_turkey(crop: dict, minimum: float, combine: Callable) -> bool:
         return False
     # Asked as if certain, SpeciesNet still says no where turkeys do not live.
     return combine([top], [1.0], crop["dets"])[0].split(";")[-1] == TURKEY.lower()
+
+
+def _holds_nothing(crop: dict) -> bool:
+    """An animal box that the classifier calls blank."""
+    return bool(crop["dets"]) and crop["dets"][0]["label"] == "animal" and \
+        crop["classes"][0].split(";")[-1] == "blank"
 
 
 def _is_empty(crop: dict) -> bool:
@@ -137,18 +152,23 @@ def read(raw: dict, combine: Callable, *, confidence: float, country: Optional[s
     best: dict[str, Animal] = {}
     boxes: dict[str, tuple[int, list]] = {}
     solid, solid_conf, animal_box = None, 0.0, False
-    unsure = bool(raw.get("error"))
+    maybe_animal = False  # a box the classifier gave an animal's name, however faint
+    doubts: list[Optional[list]] = [None] if raw.get("error") else []
+    sights: list[tuple[list, bool]] = []
     for f, frame in enumerate(raw["frames"]):
         main = True  # until a box that is not empty has been seen
         for crop in frame["crops"]:
             if not crop["classes"]:
-                unsure = True
+                doubts.append(None)
                 main = False
                 continue
             det = crop["dets"][0] if crop["dets"] else None
             box = det.get("bbox") if det else None
             if box and det["conf"] > solid_conf:
                 solid, solid_conf = (f, box), det["conf"]
+            if box and det["conf"] >= SEEN_BOX:
+                sights.append((box, _holds_nothing(crop)))
+            maybe_animal |= crop["classes"][0].split(";")[-1] not in ("blank", "human", "vehicle")
             label, score = combine(crop["classes"], crop["scores"], crop["dets"])
             animal = animal_from_label(label, score, country, region, bird_names or {})
             if wants_bird_name(crop, confidence):
@@ -156,7 +176,7 @@ def read(raw: dict, combine: Callable, *, confidence: float, country: Optional[s
                     animal = Animal(TURKEY, crop["scores"][0], SPECIES, "aves", "phasianidae")
                 else:
                     named = match_bird(crop["feat"]) if match_bird and crop.get("feat") else ("", 0.0)
-                    if named[1] >= BIRD_NAME_MIN:
+                    if named[1] >= (BIRD_NAME_MIN if bird_score(crop) >= FAINT_BIRD else FAINT_BIRD_NAME_MIN):
                         animal = Animal(named[0], named[1], SPECIES, "aves")
                     elif not (animal and animal.cls == "aves" and animal.level == SPECIES and score >= confidence):
                         animal = Animal(BIRD, bird_score(crop), GROUP, "aves")
@@ -170,14 +190,17 @@ def read(raw: dict, combine: Callable, *, confidence: float, country: Optional[s
             elif label.split(";")[-1] != "blank":
                 # Weak extra boxes are usually leaves; only a frame's main box or a solid one counts.
                 firm = det is not None and det["conf"] >= SOLID_BOX
-                unsure |= main or firm
+                if main or firm:
+                    doubts.append(box if box and _holds_nothing(crop) and crop["scores"][0] >= NOTHING else None)
                 animal_box |= firm and det["label"] == "animal" and crop["classes"][0].split(";")[-1] != "blank"
             main = False
     if TURKEY in best:  # a flock is one kind of bird; the odd one out is a turkey seen badly
         best = {n: a for n, a in best.items() if n == TURKEY or a.cls != "aves" or a.score >= SURE_BIRD}
     if best:
-        return Reading(list(best.values()), "ok", boxes, solid, animal_box)
-    return Reading([], "review" if unsure else "blank", boxes, solid, animal_box)
+        return Reading(list(best.values()), "ok", boxes, solid, animal_box, sights=sights)
+    if doubts and maybe_animal and None not in doubts:
+        doubts.append(None)
+    return Reading([], "review" if doubts else "blank", boxes, solid, animal_box, doubts, sights)
 
 
 def interpret(raw: dict, combine: Callable, **settings) -> tuple[list[Animal], str]:

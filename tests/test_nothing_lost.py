@@ -191,3 +191,114 @@ def test_unwritable_report_does_not_look_like_a_failed_sort(world, card, tmp_pat
     (tmp_path / "locked.csv").mkdir()
     r = sort(card, tmp_path, report_csv=tmp_path / "locked.csv")
     assert r.total_files_sorted == 4 and any("report" in n for n in r.notices)
+
+
+@pytest.fixture
+def stump(world, tmp_path, monkeypatch):
+    """Seven days of the same stump, called an animal by the detector and blank by the classifier."""
+    monkeypatch.setattr(ts, "make_combiner", lambda *a: lambda classes, scores, dets: ("u;;;;;;animal", scores[0]))
+    d = tmp_path / "card"
+    d.mkdir()
+    for n in range(1, 8):
+        (d / f"2026010{n}_080000.jpg").write_bytes(b"-%d" % n)
+    return d
+
+
+def test_a_stump_goes_to_blank_and_part_of_the_card_changes_nothing(stump, tmp_path):
+    assert sort(stump, tmp_path).species_counts == {"Blank": 7}
+    before = files(tmp_path / "out")
+    for n in range(3, 8):
+        (stump / f"2026010{n}_080000.jpg").unlink()
+    r = sort(stump, tmp_path, dry_run=False)
+    assert r.total_files_sorted == 0 and files(tmp_path / "out") == before
+
+
+def test_too_few_photos_of_a_stump_stay_in_review(stump, tmp_path):
+    for n in range(6, 8):
+        (stump / f"2026010{n}_080000.jpg").unlink()
+    assert sort(stump, tmp_path).species_counts == {"Review": 5}
+
+
+@pytest.fixture
+def blurry(stump, monkeypatch):
+    for n in range(3, 8):
+        (stump / f"2026010{n}_080000.jpg").unlink()
+    measured = []
+
+    def measure(path):
+        measured.append(path.name)
+        return (0.5, 0.0) if path.name.startswith("20260101") else (9.0, 0.0)
+    monkeypatch.setattr(ts.tc_blur, "measure", measure)
+    return stump, measured
+
+
+def test_a_blurry_photo_is_rejected_and_measured_once(blurry, tmp_path):
+    card, measured = blurry
+    r = sort(card, tmp_path)
+    assert files(tmp_path / "out") == ["Reject/2026-01-01_08-00-00_Reject.jpg", "Review/2026-01-02_08-00-00_Review.jpg"]
+    assert any("1 in Reject" in n for n in format_run_summary(r)["notes"])
+    assert sort(card, tmp_path).total_files_sorted == 0 and len(measured) == 2
+
+
+def test_turning_reject_off_and_on_moves_the_file(blurry, tmp_path):
+    card, _ = blurry
+    sort(card, tmp_path, reject_blurry=False)
+    assert all(f.startswith("Review/") for f in files(tmp_path / "out"))
+    sort(card, tmp_path)
+    assert "Reject/2026-01-01_08-00-00_Reject.jpg" in files(tmp_path / "out")
+    sort(card, tmp_path, reject_blurry=False)
+    assert len(files(tmp_path / "out")) == 2 and all(f.startswith("Review/") for f in files(tmp_path / "out"))
+
+
+def test_reject_is_a_folder_even_without_species_folders(blurry, tmp_path):
+    sort(blurry[0], tmp_path, subfolders=False)
+    assert files(tmp_path / "out") == ["2026-01-02_08-00-00_Review.jpg", "Reject/2026-01-01_08-00-00_Reject.jpg"]
+
+
+def test_a_named_photo_is_never_measured(world, card, tmp_path, monkeypatch):
+    monkeypatch.setattr(ts.tc_blur, "measure", lambda path: (0.0, 0.0))
+    (card / "20260101_080002.jpg").unlink()
+    assert "Reject" not in sort(card, tmp_path).species_counts
+
+
+@pytest.fixture
+def perch(world, stump):
+    """The stump's place, but birds sit there too, so an empty photo of it is worth a look."""
+    for n in range(1, 7):
+        (stump / f"2026020{n}_080000.jpg").write_bytes(b"B%d" % n)
+    return stump
+
+
+@pytest.mark.parametrize("part_first", [False, True])
+def test_part_of_a_card_never_turns_a_perch_into_scenery(perch, tmp_path, monkeypatch, part_first):
+    monkeypatch.setattr(ts, "make_combiner", lambda *a: lambda classes, scores, dets: (
+        "u;;;;;;animal" if classes[0] == BLANK else classes[0], scores[0]))
+    birds = {p: p.read_bytes() for p in perch.glob("202602*")}
+
+    def hide(yes):
+        for p, data in birds.items():
+            p.unlink() if yes else p.write_bytes(data)
+    if part_first:
+        hide(True)
+        sort(perch, tmp_path)
+        hide(False)
+    sort(perch, tmp_path)
+    empty = [f for f in files(tmp_path / "out") if "2026-01-" in f]
+    assert len(empty) == 7 and all(f.startswith("Review/") for f in empty)
+    hide(True)
+    sort(perch, tmp_path)
+    assert [f for f in files(tmp_path / "out") if "2026-01-" in f] == empty
+
+
+def test_another_window_can_save_while_this_one_measures(blurry, tmp_path, monkeypatch):
+    import sqlite3
+    real = ts.tc_plan.make_plan
+
+    def make_plan(*a, **kw):
+        other = sqlite3.connect(tmp_path / "r.db", timeout=0.1)
+        other.execute("INSERT OR REPLACE INTO facts VALUES('k','m','n',1)")
+        other.commit()
+        other.close()
+        return real(*a, **kw)
+    monkeypatch.setattr(ts.tc_plan, "make_plan", make_plan)
+    assert sort(blurry[0], tmp_path).species_counts == {"Reject": 1, "Review": 1}
