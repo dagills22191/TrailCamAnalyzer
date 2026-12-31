@@ -2,16 +2,19 @@
 
 Newest first. Each entry cites its commits; `git log` is the full backstop.
 
-## 2026-12-29 — 1.7.0 (in progress, not released)
+## 2026-12-29 — 1.7.0 (built, not released)
 
 - **Reject:** badly blurred photos without a name go to `Reject` instead of `Review`, and there is a Reject button. It takes 9 of 1,038 `Review` files on the woods set and none on the winter card. An earlier version took 19 and 2, but on an unseen card it rejected a deer seen through a fogged lens, so a photo with a small box or an animal name on any box now stays in `Review`.
-- **Things that never move** go to `Blank` when the classifier calls the box blank, others from the same folder show it over a day or more, and 90% of the boxes in that place are blank. Winter card: `Review` 878 to 225. Woods: 32 files. Feeder card: 4, all a stump. Without the 90% test it also took 3 birds on a perch and a squirrel.
+- **Things that never move** go to `Blank` when the classifier calls the box blank, others from the same folder show it over a day or more, and 90% of the boxes in that place are blank. Winter card: `Review` 878 to 227. Woods: 32 files. Feeder card: 4, all a stump. Without the 90% test it also took 3 birds on a perch and a squirrel.
 - **Before and after:** the big photo window shows the same camera's photos on either side, with **Same as this**.
 - **Bird names:** when SpeciesNet is under 60% sure of a bird, the bird model must be 85% sure of the name.
 - **Update notice**, at most one request a day, can be turned off.
 - Tested and left out: SpeciesNet 5.0.7 and BioCLIP 2.5 (no better on real photos), copying names from neighboring photos (right 11 times in 36), and one tile per burst (already there).
 - **Unseen card** (4,822 files, dry run): `Review` 407 to 121. 100 of the 286 files moved to `Blank` were looked at, none with an animal; nearly all are one log, so this says little about other places.
 - Two design reviews and one code review. The code review found 5 bugs, all fixed with tests: a 1970 camera date stopped the sort, sorting part of a card could turn a perch into scenery for good, a faintly named animal could be overlooked, Same as this could use a name that had just changed, and the saved results stayed locked during a sort.
+- **Reject on 10,444 more unseen photos:** 25 were badly blurred and none were rejected (16 `Blank`, 6 named, 3 `Review`). It will rarely act by itself; the button does most of the work.
+- **Both installers built from `f8cc2a9`.** Each packaged app sorted 998 files the same as the source code, from saved results, and reached GitHub for the version check. The installers have not been run. Waiting for Tim to try it before release.
+- Commits: `a31d5e5` (features), `f8cc2a9` (the Reject fix).
 
 ## 2026-12-29 — 1.6.1 (released)
 
